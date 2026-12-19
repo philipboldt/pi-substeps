@@ -3,7 +3,7 @@
  * per meaningful moment, so the manager sees the subagent WITHOUT polling.
  *
  * The manager process already receives every child event push-based over the
- * RPC stdout NDJSON pipe (src/child-rpc.ts). This emitter turns that stream
+ * RPC stdout NDJSON pipe (src/child/rpc.ts). This emitter turns that stream
  * into human-readable progress lines:
  *
  *   s3 · ⏳ bash ($ npm test)

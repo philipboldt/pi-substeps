@@ -1,6 +1,6 @@
 /**
  * Locate the pi CLI bundle (cli.js) — ONE implementation shared by the
- * extension (child-rpc.ts re-exports it) and the test harnesses (the mjs
+ * extension (child/rpc.ts re-exports it) and the test harnesses (the mjs
  * drivers import this module directly via node type-stripping).
  *
  * The package `exports` map does not expose dist/bundle/cli.js (and is
