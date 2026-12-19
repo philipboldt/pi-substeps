@@ -22,7 +22,7 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,6 +103,110 @@ export function killTree(
 /** Default runs directory for pid records (orphan reconciliation input). */
 export function defaultRunsDir(): string {
 	return join(tmpdir(), "pi-substeps", "runs");
+}
+
+/** Cap on pid records scanned per reconciliation (bounded boot sweep). */
+const RECONCILE_SCAN_LIMIT = 200;
+
+export interface ReconcileOrphansOptions {
+	/** Session start time; records with startedAt >= now belong to this session and are kept. Default Date.now(). */
+	now?: number;
+	/** Liveness probe; default process.kill(pid, 0). */
+	aliveProbe?: (pid: number) => boolean;
+	/** Tree-kill per orphan; default killTree(pid). */
+	kill?: (pid: number) => void | Promise<void>;
+	/** Max pid records scanned (bounded); default 200. */
+	limit?: number;
+}
+
+/**
+ * Orphan reconciliation (manager boot): scan <runsDir>/child-*.pid and,
+ * for each record whose pid is still alive AND whose startedAt is older
+ * than the current session start (records created during this session are
+ * kept), tree-kill it and delete the record. Mirrors pi-jobs' "reconcile
+ * stale pids on next start" pattern. Bounded, best-effort, never throws.
+ * Returns the pids that were killed.
+ */
+export async function reconcileOrphans(runsDir: string, opts: ReconcileOrphansOptions = {}): Promise<number[]> {
+	const killed: number[] = [];
+	const now = opts.now ?? Date.now();
+	const probe = opts.aliveProbe ?? defaultIsAlive;
+	const kill = opts.kill ?? ((pid: number) => killTree(pid));
+	const limit = opts.limit ?? RECONCILE_SCAN_LIMIT;
+
+	let names: string[];
+	try {
+		names = readdirSync(runsDir)
+			.filter((name) => /^child-\d+\.pid$/.test(name))
+			.slice(0, limit);
+	} catch {
+		return killed; // no runs dir (yet): nothing to reconcile
+	}
+
+	for (const name of names) {
+		const recordPath = join(runsDir, name);
+		let pid: number | undefined;
+		let startedAt: number | undefined;
+		try {
+			const parsed = JSON.parse(readFileSync(recordPath, "utf8")) as { pid?: unknown; startedAt?: unknown };
+			if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) pid = parsed.pid;
+			if (typeof parsed.startedAt === "number") startedAt = parsed.startedAt;
+		} catch {
+			continue; // unparsable record: leave it alone
+		}
+		if (pid == null) continue;
+		// Records created at/after the session start belong to this session: keep.
+		if (startedAt == null || startedAt >= now) continue;
+		let alive = false;
+		try {
+			alive = probe(pid);
+		} catch {
+			continue;
+		}
+		if (!alive) continue;
+		try {
+			await kill(pid);
+			killed.push(pid);
+			rmSync(recordPath, { force: true });
+		} catch {
+			/* best-effort: never breaks session start */
+		}
+	}
+	return killed;
+}
+
+/** Default age for watch logs before they get pruned: 7 days. */
+export const WATCH_LOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Prune watch logs: delete sibling run-*.jsonl files in `dir` (tmpdir/pi-substeps)
+ * older than maxAgeMs (default 7 days). Best-effort, never throws. Returns the
+ * deleted file names.
+ */
+export function pruneRunLogs(dir: string, opts: { now?: number; maxAgeMs?: number } = {}): string[] {
+	const removed: string[] = [];
+	const now = opts.now ?? Date.now();
+	const maxAgeMs = opts.maxAgeMs ?? WATCH_LOG_MAX_AGE_MS;
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return removed; // dir missing/unreadable: nothing to prune
+	}
+	for (const name of names) {
+		if (!/^run-.+\.jsonl$/.test(name)) continue;
+		const filePath = join(dir, name);
+		try {
+			const stat = statSync(filePath);
+			if (now - stat.mtimeMs > maxAgeMs) {
+				rmSync(filePath, { force: true });
+				removed.push(name);
+			}
+		} catch {
+			/* vanished mid-sweep or stat failed: fine */
+		}
+	}
+	return removed;
 }
 
 /**

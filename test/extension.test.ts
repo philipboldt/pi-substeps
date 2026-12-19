@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { sdkChildFactory, type ChildHandle } from "../src/child.ts";
 import substepsExtension, { coerceWatchValue, resolveChildFactory } from "../src/extension.ts";
@@ -89,8 +92,14 @@ function makeExtension(childPid?: number) {
 			children.push(child);
 			return child;
 		},
+		runsDir: mkdtempSync(join(tmpdir(), "substeps-ext-runs-")),
 	});
 	return { pi, tools, commands, children };
+}
+
+/** Fresh temp directory (for pid-record / log-fs tests). */
+function tempDir(prefix: string): string {
+	return mkdtempSync(join(tmpdir(), prefix));
 }
 
 /** TUI-mode context that records widgets, overlay opens, and notifications. */
@@ -247,7 +256,7 @@ describe("substeps extension wiring", () => {
 
 	it("session_start restores a persisted plan", async () => {
 		const { pi, sessionStartHandlers } = mockPi();
-		substepsExtension(pi);
+		substepsExtension(pi, { runsDir: tempDir("substeps-ext-restore-") });
 
 		const branch = [
 			{ type: "custom", customType: "substeps-plan", data: { goal: "Old", steps: [{ id: "s1", title: "A", task: "a", status: "done", attempts: 1 }], createdAt: 1, updatedAt: 1 } },
@@ -258,7 +267,7 @@ describe("substeps extension wiring", () => {
 		const tools2 = mockPi();
 		// Re-register on a fresh mock but simulate restore by feeding the same handler:
 		const fresh = mockPi();
-		substepsExtension(fresh.pi);
+		substepsExtension(fresh.pi, { runsDir: tempDir("substeps-ext-restore2-") });
 		for (const handler of fresh.sessionStartHandlers) await handler({}, ctx);
 
 		const result = await fresh.tools.get("substeps_status")!.definition.execute("tc", {}, undefined, undefined, fakeCtx().ctx);
@@ -385,5 +394,85 @@ describe("substeps_step watch coercion and pid display", () => {
 
 		const status = await tools.get("substeps_status")!.definition.execute("tc-status", {}, undefined, undefined, ctx);
 		expect(status.content[0].text).toContain("pid 4321");
+	});
+});
+describe("session_start orphan reconciliation", () => {
+	const cleanupDirs: string[] = [];
+	afterEach(() => {
+		for (const dir of cleanupDirs) rmSync(dir, { recursive: true, force: true });
+		cleanupDirs.length = 0;
+	});
+
+	function makeRunsDir(): string {
+		const dir = tempDir("substeps-reconcile-");
+		cleanupDirs.push(dir);
+		return dir;
+	}
+
+	async function fireSessionStart(extensionOptions: Parameters<typeof substepsExtension>[1]): Promise<void> {
+		const { pi, sessionStartHandlers } = mockPi();
+		substepsExtension(pi, extensionOptions);
+		expect(sessionStartHandlers.length).toBe(1);
+		for (const handler of sessionStartHandlers) await handler({}, fakeCtx().ctx);
+	}
+
+	it("tree-kills a stale live pid recorded by an earlier session and removes the record", async () => {
+		const runsDir = makeRunsDir();
+		const recordPath = join(runsDir, "child-9999.pid");
+		writeFileSync(recordPath, JSON.stringify({ pid: 9999, startedAt: Date.now() - 60_000 }));
+		const killed: number[] = [];
+
+		await fireSessionStart({
+			runsDir,
+			aliveProbe: (pid) => pid === 9999,
+			reconcileKill: (pid) => {
+				killed.push(pid);
+			},
+		});
+
+		expect(killed).toEqual([9999]);
+		expect(existsSync(recordPath)).toBe(false);
+	});
+
+	it("keeps a record created during this session (startedAt >= session start)", async () => {
+		const runsDir = makeRunsDir();
+		const recordPath = join(runsDir, "child-7777.pid");
+		writeFileSync(recordPath, JSON.stringify({ pid: 7777, startedAt: Date.now() + 60_000 }));
+		const killed: number[] = [];
+
+		await fireSessionStart({
+			runsDir,
+			aliveProbe: () => true,
+			reconcileKill: (pid) => {
+				killed.push(pid);
+			},
+		});
+
+		expect(killed).toEqual([]);
+		expect(existsSync(recordPath)).toBe(true);
+	});
+
+	it("ignores a dead pid without killing or touching the record", async () => {
+		const runsDir = makeRunsDir();
+		const recordPath = join(runsDir, "child-5555.pid");
+		writeFileSync(recordPath, JSON.stringify({ pid: 5555, startedAt: Date.now() - 60_000 }));
+		const killed: number[] = [];
+
+		await fireSessionStart({
+			runsDir,
+			aliveProbe: () => false,
+			reconcileKill: (pid) => {
+				killed.push(pid);
+			},
+		});
+
+		expect(killed).toEqual([]);
+		expect(existsSync(recordPath)).toBe(true);
+	});
+
+	it("never breaks session start when the runs dir is missing", async () => {
+		const runsDir = join(makeRunsDir(), "nope");
+		// Reaching here without throwing is the assertion.
+		await fireSessionStart({ runsDir, aliveProbe: () => true, reconcileKill: () => {} });
 	});
 });

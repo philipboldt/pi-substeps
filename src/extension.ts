@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { sdkChildFactory, type ChildFactory } from "./child.ts";
-import { rpcChildFactory } from "./child-rpc.ts";
+import { defaultRunsDir, pruneRunLogs, reconcileOrphans, rpcChildFactory } from "./child-rpc.ts";
 import { StepEngine, type StepResult } from "./engine.ts";
 import { formatDuration, renderSubstepWidgetLines, statusIcon, truncateText } from "./format.ts";
 import { PlanStore } from "./plan.ts";
@@ -84,6 +84,12 @@ export function coerceWatchValue(value: unknown): "auto" | "overlay" | "window" 
 export interface SubstepsExtensionOptions {
 	/** Child factory override (tests); default resolveChildFactory(process.env). */
 	createChild?: ChildFactory;
+	/** Directory with child pid records for orphan reconciliation; default tmpdir/pi-substeps/runs. */
+	runsDir?: string;
+	/** Liveness probe for orphan reconciliation (tests); default process.kill(pid, 0). */
+	aliveProbe?: (pid: number) => boolean;
+	/** Tree-kill used by orphan reconciliation (tests); default killTree(pid). */
+	reconcileKill?: (pid: number) => void | Promise<void>;
 }
 
 export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExtensionOptions = {}): void {
@@ -102,6 +108,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 
 	// Restore the plan from the session branch (newest entry wins).
 	pi.on("session_start", async (_event, ctx) => {
+		const sessionStartedAt = Date.now();
 		try {
 			const entries = ctx.sessionManager.getBranch();
 			for (let i = entries.length - 1; i >= 0; i--) {
@@ -121,6 +128,19 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 			plan.recover();
 		} catch {
 			// Ignore restore failures; plan can be re-set.
+		}
+
+		// Orphan reconciliation (manager boot): tree-kill children left over
+		// from earlier sessions (pid alive + record older than this session
+		// start) and delete their pid records. Bounded, best-effort.
+		try {
+			await reconcileOrphans(options.runsDir ?? defaultRunsDir(), {
+				now: sessionStartedAt,
+				aliveProbe: options.aliveProbe,
+				kill: options.reconcileKill,
+			});
+		} catch {
+			// Reconciliation must never break session start.
 		}
 	});
 
@@ -407,6 +427,8 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 	function openWatcherWindow(ctx: Pick<ExtensionContext, "ui">): (line: string) => void {
 		const dir = join(tmpdir(), "pi-substeps");
 		mkdirSync(dir, { recursive: true });
+		// Prune watch logs older than 7 days (best-effort, never throws).
+		pruneRunLogs(dir);
 		const logFile = join(dir, `run-${Date.now()}.jsonl`);
 		const sink = (line: string): void => {
 			try {
