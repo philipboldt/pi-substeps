@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { sdkChildFactory, type ChildHandle } from "../src/child.ts";
+import { sdkChildFactory } from "../src/child/sdk.ts";
+import type { ChildHandle } from "../src/child/types.ts";
 import substepsExtension, { coerceWatchValue, resolveChildFactory } from "../src/extension.ts";
 
 /** Minimal ExtensionAPI mock: records registrations and lets tests drive tools. */

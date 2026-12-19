@@ -26,7 +26,7 @@
  * Pure logic — timers, clock, and emit are injectable; no pi dependency.
  */
 
-import type { ChildEvent } from "./child.ts";
+import type { ChildEvent } from "./child/types.ts";
 import {
 	DEFAULT_PROGRESS_MAX_LINES,
 	DEFAULT_PROGRESS_THROTTLE_MS,

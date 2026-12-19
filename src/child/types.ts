@@ -1,0 +1,40 @@
+/**
+ * Child runner types: the boundary between the engine and however a
+ * subagent session is created. The default factory uses the pi SDK
+ * in-process (fresh in-memory session = clean context per step); the rpc
+ * factory spawns a managed child process. Tests inject fakes.
+ */
+
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+
+/** Minimal event shape the engine cares about; real events are richer. */
+export interface ChildEvent {
+	type: string;
+	[key: string]: unknown;
+}
+
+export interface ChildHandle {
+	/** Send the step prompt; resolves when the run finishes. */
+	prompt(text: string): Promise<void>;
+	abort(): Promise<void>;
+	getLastAssistantText(): string | undefined;
+	subscribe(listener: (event: ChildEvent) => void): () => void;
+	dispose(): void;
+	/** OS pid of the child, when the child is a managed process (rpc factory). */
+	pid?: number;
+}
+
+export interface CreateChildOptions {
+	cwd?: string;
+	model?: unknown;
+	thinkingLevel?: ThinkingLevel;
+	/** Tool allowlist for the child (names/patterns). Omitted = pi default. */
+	tools?: string[];
+	/** Tool names to disable, e.g. our own substeps tools to avoid recursion. */
+	excludeTools?: string[];
+}
+
+export type ChildFactory = (options: CreateChildOptions) => Promise<ChildHandle>;
+
+/** Tools this extension registers; children get them excluded to avoid recursion. */
+export const SUBSTEPS_TOOL_NAMES = ["substeps_plan", "substeps_status", "substeps_step"];

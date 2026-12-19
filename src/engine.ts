@@ -9,8 +9,9 @@
  *   fully testable without pi.
  */
 
-import type { ChildEvent, ChildFactory } from "./child.ts";
-import { buildPlanOverview, buildStepPrompt, sdkChildFactory } from "./child.ts";
+import type { ChildEvent, ChildFactory } from "./child/types.ts";
+import { sdkChildFactory } from "./child/sdk.ts";
+import { buildPlanOverview, buildStepPrompt } from "./prompt.ts";
 import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
 import { PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
 
@@ -82,7 +83,7 @@ export class StepEngine {
 	#deps: StepEngineDeps;
 	#createChild: ChildFactory;
 	#active: RunHandle | undefined;
-	#activeChild: import("./child.ts").ChildHandle | undefined;
+	#activeChild: import("./child/types.ts").ChildHandle | undefined;
 	#last: RunHandle | undefined;
 	#listeners = new Set<(handle: RunHandle) => void>();
 	#eventListeners = new Set<(handle: RunHandle, event: ChildEvent) => void>();
@@ -156,7 +157,7 @@ export class StepEngine {
 		this.#deps.onPlanChanged?.(plan);
 		this.#emit();
 
-		let child: import("./child.ts").ChildHandle | undefined;
+		let child: import("./child/types.ts").ChildHandle | undefined;
 		// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr, or explicit sink).
 		const debugSink: ((line: string) => void) | undefined =
 			options.eventSink ??

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChildEvent } from "../src/child.ts";
+import type { ChildEvent } from "../src/child/types.ts";
 import {
 	killTree,
 	pruneRunLogs,

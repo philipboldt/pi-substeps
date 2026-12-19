@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildPlanOverview, buildStepPrompt, type ChildEvent, type ChildFactory, type ChildHandle } from "../src/child.ts";
+import type { ChildEvent, ChildFactory, ChildHandle } from "../src/child/types.ts";
 import { StepEngine } from "../src/engine.ts";
 import { PlanStore } from "../src/plan.ts";
 
@@ -283,28 +283,6 @@ describe("StepEngine.runStep", () => {
 		});
 		await engine.runStep(1);
 		expect(changes.length).toBe(2); // markRunning + markStatus
-	});
-});
-
-describe("buildStepPrompt / buildPlanOverview", () => {
-	it("builds overview lines", () => {
-		const overview = buildPlanOverview([
-			{ id: "s1", title: "A", status: "done" },
-			{ id: "s2", title: "B", status: "running" },
-		]);
-		expect(overview).toBe("- [done] s1: A\n- [running] s2: B");
-	});
-
-	it("omits context section when empty", () => {
-		const prompt = buildStepPrompt({
-			goal: "g",
-			stepTitle: "t",
-			stepTask: "k",
-			stepNumber: 1,
-			stepCount: 1,
-			planOverview: "- [running] s1: t",
-		});
-		expect(prompt).not.toContain("Context from the orchestrator");
 	});
 });
 

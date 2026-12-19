@@ -23,8 +23,8 @@ import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ChildEvent, ChildFactory, ChildHandle, CreateChildOptions } from "./child.ts";
-import { SUBSTEPS_TOOL_NAMES } from "./child.ts";
+import type { ChildEvent, ChildFactory, ChildHandle, CreateChildOptions } from "./child/types.ts";
+import { SUBSTEPS_TOOL_NAMES } from "./child/types.ts";
 import { resolveCliPath } from "./cli-path.ts";
 import { runsDir as configRunsDir, settleGraceMs as configSettleGraceMs } from "./config.ts";
 
