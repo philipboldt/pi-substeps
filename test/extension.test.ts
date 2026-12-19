@@ -52,16 +52,26 @@ function fakeCtx(overrides: Record<string, unknown> = {}) {
 	};
 }
 
-/** Auto-settling fake child (no model, no process): records prompts + dispose. */
+/** Auto-settling fake child (no model, no process): records prompts + dispose.
+ * Optionally exposes a pid and replays canned child events before settling. */
 class FakeStepChild implements ChildHandle {
 	prompts: string[] = [];
 	disposed = 0;
 	pid?: number;
+	#events: Array<{ type: string; [key: string]: unknown }>;
 	#listeners = new Set<(event: { type: string }) => void>();
+
+	constructor(options: { pid?: number; events?: Array<{ type: string; [key: string]: unknown }> } = {}) {
+		this.pid = options.pid;
+		this.#events = options.events ?? [];
+	}
 
 	prompt(text: string): Promise<void> {
 		this.prompts.push(text);
 		queueMicrotask(() => {
+			for (const event of this.#events) {
+				for (const listener of this.#listeners) listener(event);
+			}
 			for (const listener of this.#listeners) listener({ type: "agent_settled" });
 		});
 		return Promise.resolve();
@@ -82,13 +92,12 @@ class FakeStepChild implements ChildHandle {
 }
 
 /** Extension wired to a fake child factory; returns everything the tests assert on. */
-function makeExtension(childPid?: number) {
+function makeExtension(childPid?: number, childEvents?: Array<{ type: string; [key: string]: unknown }>) {
 	const { pi, tools, commands } = mockPi();
 	const children: FakeStepChild[] = [];
 	substepsExtension(pi, {
 		createChild: async () => {
-			const child = new FakeStepChild();
-			child.pid = childPid;
+			const child = new FakeStepChild({ pid: childPid, events: childEvents });
 			children.push(child);
 			return child;
 		},
@@ -424,6 +433,7 @@ describe("session_start orphan reconciliation", () => {
 
 		await fireSessionStart({
 			runsDir,
+			isAncestor: () => false,
 			aliveProbe: (pid) => pid === 9999,
 			reconcileKill: (pid) => {
 				killed.push(pid);
@@ -474,5 +484,68 @@ describe("session_start orphan reconciliation", () => {
 		const runsDir = join(makeRunsDir(), "nope");
 		// Reaching here without throwing is the assertion.
 		await fireSessionStart({ runsDir, aliveProbe: () => true, reconcileKill: () => {} });
+	});
+});
+
+describe("step result activity trace (manager-chat visibility)", () => {
+	/** Run one step against a fake child replaying canned events; return the tool result. */
+	async function runTracedStep(events: Array<{ type: string; [key: string]: unknown }>, pid?: number) {
+		const { tools } = makeExtension(pid, events);
+		const { ctx } = fakeCtx();
+		await tools.get("substeps_plan")!.definition.execute(
+			"tc-plan",
+			{ goal: "G", steps: [{ title: "Only", task: "Do it" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		return tools.get("substeps_step")!.definition.execute("tc-step", { step: 1, watch: false }, undefined, undefined, ctx);
+	}
+
+	it("appends a Subagent activity section with tool previews and the child pid", async () => {
+		const result = await runTracedStep(
+			[
+				{ type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } },
+				{ type: "tool_execution_end", toolName: "bash", isError: false, result: { content: [{ type: "text", text: "112 tests passed" }] } },
+				{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "all green, writing the report" } },
+			],
+			4321,
+		);
+
+		const text = result.content[0].text as string;
+		expect(text).toContain("Subagent report:");
+		expect(text).toContain("Fake report.");
+		expect(text).toContain("## Subagent activity (child pid 4321)");
+		expect(text).toContain("⚙ $ npm test");
+		expect(text).toContain("↳ ✓ bash: 112 tests passed");
+		expect(text).toContain("❯ all green, writing the report");
+		// The pid is also observable via the tool details (RPC consumers).
+		expect((result.details as { pid?: number }).pid).toBe(4321);
+	});
+
+	it("truncates the activity trace to the last 40 lines", async () => {
+		const events = Array.from({ length: 50 }, (_, i) => ({
+			type: "tool_execution_start",
+			toolName: "bash",
+			args: { command: `cmd ${String(i)}` },
+		}));
+		const result = await runTracedStep(events, 1111);
+		const text = result.content[0].text as string;
+		// 50 events + "Prompt sent" note + "Finished" note = 52 activities → last 40 shown.
+		expect(text).toContain("## Subagent activity (last 40 of 52 · child pid 1111)");
+		const traceLines = text.split("## Subagent activity")[1].split("\n").slice(1).filter((l) => l.trim().length > 0);
+		expect(traceLines).toHaveLength(40);
+		// Oldest lines dropped, newest kept.
+		expect(text).toContain("⚙ $ cmd 49");
+		expect(text).not.toContain("⚙ $ cmd 0\n");
+		expect(text).not.toContain("⚙ $ cmd 10\n");
+	});
+
+	it("omits the pid note for children without a pid", async () => {
+		const result = await runTracedStep([{ type: "tool_execution_start", toolName: "read", args: { path: "x.ts" } }]);
+		const text = result.content[0].text as string;
+		expect(text).toContain("## Subagent activity\n");
+		expect(text).toContain("⚙ read x.ts");
+		expect((result.details as { pid?: number }).pid).toBeUndefined();
 	});
 });

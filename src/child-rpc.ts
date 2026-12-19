@@ -19,7 +19,7 @@
  * without pi or a model.
  */
 
-import { spawn as nodeSpawn } from "node:child_process";
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -46,6 +46,63 @@ function defaultIsAlive(pid: number): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Parent pid of an arbitrary process: posix via /proc/<pid>/stat, win32 via
+ * a CIM query. Null when indeterminate (process gone / no access / timeout).
+ */
+function parentPidOf(pid: number): number | null {
+	if (process.platform !== "win32") {
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			// "pid (comm) state ppid ..." — comm may contain spaces/parens.
+			const afterComm = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+			const ppid = Number(afterComm[1]);
+			return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+		} catch {
+			return null;
+		}
+	}
+	try {
+		const out = spawnSync(
+			"powershell.exe",
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ParentProcessId`,
+			],
+			{ encoding: "utf8", windowsHide: true, timeout: 3_000 },
+		);
+		const n = Number(String(out.stdout ?? "").trim());
+		return Number.isInteger(n) && n > 0 ? n : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Max ancestor-chain hops when walking up from this process. */
+const ANCESTOR_WALK_LIMIT = 25;
+
+/**
+ * True when `candidate` is one of OUR ancestor pids. Critical for nested
+ * pi processes: a step child that itself runs a pi with the extension
+ * loaded (e2e tests, pi-in-pi) would otherwise reconcile the RECORD OF ITS
+ * OWN ANCESTOR (startedAt older, pid alive) and taskkill its own family.
+ * Indeterminate lookups are treated as "possibly an ancestor" (conservative:
+ * leave the orphan for the next boot rather than risk killing a live one).
+ */
+function defaultIsAncestor(candidate: number): boolean {
+	let pid = process.ppid;
+	for (let depth = 0; depth < ANCESTOR_WALK_LIMIT && pid > 1; depth += 1) {
+		if (pid === candidate) return true;
+		const parent = parentPidOf(pid);
+		if (parent == null) return true; // indeterminate → conservative skip
+		if (parent === pid) return false;
+		pid = parent;
+	}
+	return false;
 }
 
 const defaultKillRunner: KillRunner = (command, args, options) => {
@@ -124,6 +181,12 @@ export interface ReconcileOrphansOptions {
 	 * child's session start) and taskkill its own tree. Default process.pid.
 	 */
 	selfPid?: number;
+	/**
+	 * Ancestor check; default walks our ppid chain. A record whose pid is one
+	 * of our ancestors (e.g. a step child running an e2e test that loads the
+	 * extension) is never reconciled. Default defaultIsAncestor.
+	 */
+	isAncestor?: (pid: number) => boolean;
 }
 
 /**
@@ -175,6 +238,13 @@ export async function reconcileOrphans(runsDir: string, opts: ReconcileOrphansOp
 			continue;
 		}
 		if (!alive) continue;
+		// An ancestor (nested pi-in-pi: our own parent/manager chain): keep it.
+		const isAncestor = opts.isAncestor ?? defaultIsAncestor;
+		try {
+			if (isAncestor(pid)) continue;
+		} catch {
+			continue; // indeterminate → conservative: don't kill
+		}
 		try {
 			await kill(pid);
 			killed.push(pid);

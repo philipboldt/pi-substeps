@@ -49,6 +49,8 @@ export interface StepResult {
 	activities: StepActivity[];
 	durationMs: number;
 	error?: string;
+	/** OS pid of the managed child process, when the child factory exposed one. */
+	childPid?: number;
 }
 
 export interface RunStepOptions {
@@ -260,6 +262,7 @@ export class StepEngine {
 			activities: [...handle.activities],
 			durationMs: handle.endedAt - handle.startedAt,
 			...(handle.error ? { error: handle.error } : {}),
+			...(handle.childPid != null ? { childPid: handle.childPid } : {}),
 		};
 	}
 

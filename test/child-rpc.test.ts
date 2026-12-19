@@ -413,6 +413,7 @@ describe("reconcileOrphans", () => {
 
 		const result = await reconcileOrphans(runsDir, {
 			now: 60_000,
+			isAncestor: () => false,
 			aliveProbe: (pid) => pid === 4321,
 			kill: (pid) => {
 				killed.push(pid);
@@ -469,6 +470,7 @@ describe("reconcileOrphans", () => {
 
 		await reconcileOrphans(runsDir, {
 			now: 60_000,
+			isAncestor: () => false,
 			aliveProbe: () => true,
 			kill: (pid) => {
 				killed.push(pid);
@@ -491,6 +493,7 @@ describe("reconcileOrphans", () => {
 		const result = await reconcileOrphans(runsDir, {
 			now: 60_000,
 			selfPid: 4242,
+			isAncestor: () => false,
 			aliveProbe: () => true,
 			kill: (pid) => {
 				killed.push(pid);
@@ -504,6 +507,68 @@ describe("reconcileOrphans", () => {
 		expect(existsSync(join(runsDir, "child-7.pid"))).toBe(false);
 	});
 
+	it("never reconciles an ancestor's record (nested pi-in-pi)", async () => {
+		// A step child running an e2e test spawns pi WITH the extension loaded;
+		// that grandchild must not taskkill the record of its own ancestor.
+		const runsDir = makeRunsDir();
+		writeFileSync(join(runsDir, "child-99.pid"), JSON.stringify({ pid: 99, startedAt: 10 }));
+		const killed: number[] = [];
+		const seen: number[] = [];
+
+		const kept = await reconcileOrphans(runsDir, {
+			now: 60_000,
+			isAncestor: (pid) => {
+				seen.push(pid);
+				return pid === 99;
+			},
+			aliveProbe: () => true,
+			kill: (pid) => {
+				killed.push(pid);
+			},
+		});
+
+		expect(kept).toEqual([]);
+		expect(killed).toEqual([]);
+		expect(seen).toEqual([99]);
+		expect(existsSync(join(runsDir, "child-99.pid"))).toBe(true);
+	});
+
+	it("still kills a stale live non-ancestor", async () => {
+		const runsDir = makeRunsDir();
+		writeFileSync(join(runsDir, "child-55.pid"), JSON.stringify({ pid: 55, startedAt: 10 }));
+		const killed: number[] = [];
+
+		const result = await reconcileOrphans(runsDir, {
+			now: 60_000,
+			isAncestor: () => false,
+			aliveProbe: () => true,
+			kill: (pid) => {
+				killed.push(pid);
+			},
+		});
+
+		expect(result).toEqual([55]);
+		expect(killed).toEqual([55]);
+		expect(existsSync(join(runsDir, "child-55.pid"))).toBe(false);
+	});
+
+	it("skips the ancestor check when the pid is already dead", async () => {
+		const runsDir = makeRunsDir();
+		writeFileSync(join(runsDir, "child-55.pid"), JSON.stringify({ pid: 55, startedAt: 10 }));
+		const isAncestor = vi.fn(() => true);
+
+		await reconcileOrphans(runsDir, {
+			now: 60_000,
+			isAncestor,
+			aliveProbe: () => false,
+			kill: () => {},
+		});
+
+		// Dead pid: record left alone, ancestor walk never needed.
+		expect(isAncestor).not.toHaveBeenCalled();
+		expect(existsSync(join(runsDir, "child-55.pid"))).toBe(true);
+	});
+
 	it("is bounded by the record limit", async () => {
 		const runsDir = makeRunsDir();
 		writeFileSync(join(runsDir, "child-1.pid"), JSON.stringify({ pid: 1, startedAt: 10 }));
@@ -513,6 +578,7 @@ describe("reconcileOrphans", () => {
 		await reconcileOrphans(runsDir, {
 			now: 60_000,
 			limit: 1,
+			isAncestor: () => false,
 			aliveProbe: () => true,
 			kill: (pid) => {
 				killed.push(pid);

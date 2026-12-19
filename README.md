@@ -17,12 +17,32 @@ pi -e ./pi_agent
 ## How it works
 
 1. The main pi session plans and stores the plan with the `substeps_plan` tool.
-2. `substeps_step { step: 1 }` spawns a **fresh subagent session** (in-process via the pi
-   SDK, `SessionManager.inMemory()` → no context bleed between steps) with a structured
+2. `substeps_step { step: 1 }` spawns a **fresh subagent** with a structured
    prompt: goal, the step task, optional parent context, and the plan status overview.
 3. Only **one subagent runs at a time** (the engine enforces it).
 4. When the step settles, the subagent's final report returns to the parent as the tool
-   result. The parent reviews it and runs the next step.
+   result — including a compact **activity trace** (what the subagent did) plus the
+   child's pid. The parent reviews it and runs the next step.
+
+## Managed child process
+
+By default each step runs in **one managed child process** —
+`node <pi-cli> --mode rpc --no-session --exclude-tools substeps_*` — spawned detached
+(`windowsHide`) with piped stdio:
+
+- The factory maps the RPC NDJSON protocol onto the engine's `ChildHandle`
+  (prompt/abort/subscribe/dispose); the step's events stream through the engine.
+- `prompt()` resolves on `agent_settled`; a 2 s settle sweep tree-kills any child that
+  outlives its settle. No orphans by design.
+- Every child writes a pid record (`<tmpdir>/pi-substeps/runs/child-<pid>.pid`);
+  on manager boot, **orphan reconciliation** tree-kills records that are stale,
+  alive, and not our own pid or an ancestor's pid (pi-in-pi safe).
+- The child's pid shows up in the widget, the viewer, `substeps_status`, and the
+  step result's activity trace.
+- Set `PI_SUBSTEPS_CHILD=inprocess` for the legacy in-process SDK child
+  (`SessionManager.inMemory()`), which is fully tested as a fallback.
+- Verify end-to-end: `node test/e2e-managed-child.mjs` — spawns a real child,
+  checks the OS process list, the pid record lifecycle, and orphan cleanup.
 
 ## Tools
 

@@ -26,6 +26,9 @@ const PLAN_ENTRY_TYPE = "substeps-plan";
 /** Activity lines shown in the live tool-call rendering while a step runs. */
 const LIVE_ACTIVITY_LIMIT = 10;
 
+/** Activity trace lines appended to the finished step tool result. */
+const ACTIVITY_TRACE_LIMIT = 40;
+
 /** One-line status for the tool's live content while a step runs. */
 function liveStatusLine(handle: { stepId: string; stepTitle: string; status: string; startedAt: number; endedAt?: number }): string {
 	const icon = handle.status === "running" ? "⏳" : handle.status === "done" ? "✓" : handle.status === "error" ? "✗" : "⊘";
@@ -90,6 +93,8 @@ export interface SubstepsExtensionOptions {
 	aliveProbe?: (pid: number) => boolean;
 	/** Tree-kill used by orphan reconciliation (tests); default killTree(pid). */
 	reconcileKill?: (pid: number) => void | Promise<void>;
+	/** Ancestor check for orphan reconciliation (tests); default ppid-chain walk. */
+	isAncestor?: (pid: number) => boolean;
 }
 
 export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExtensionOptions = {}): void {
@@ -138,6 +143,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 				now: sessionStartedAt,
 				aliveProbe: options.aliveProbe,
 				kill: options.reconcileKill,
+				isAncestor: options.isAncestor,
 			});
 		} catch {
 			// Reconciliation must never break session start.
@@ -261,6 +267,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 					status: result.status,
 					durationMs: result.durationMs,
 					activityCount: result.activities.length,
+					...(result.childPid != null ? { pid: result.childPid } : {}),
 				},
 			};
 		},
@@ -382,11 +389,33 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 
 	function renderStepResult(result: StepResult): string {
 		const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}`;
+		let body: string;
 		if (result.status === "error") {
-			return `${head}\n\nError:\n${result.error ?? "unknown"}`;
+			body = `${head}\n\nError:\n${result.error ?? "unknown"}`;
+		} else {
+			const text = result.text.trim() || "(no final report from subagent)";
+			body = `${head}\n\nSubagent report:\n${truncateText(text, 8000, 120)}`;
 		}
-		const text = result.text.trim() || "(no final report from subagent)";
-		return `${head}\n\nSubagent report:\n${truncateText(text, 8000, 120)}`;
+		return `${body}\n\n${renderActivityTrace(result)}`;
+	}
+
+	/**
+	 * Compact activity trace appended to every step tool result. In TUI the
+	 * widget/overlay shows the stream live; in RPC/chat the tool result is the
+	 * only channel, so the manager chat can see what the subagent was doing:
+	 * tool calls with arg/result previews (same truncation rules as the widget)
+	 * plus the managed child pid. Capped at the last ACTIVITY_TRACE_LIMIT lines.
+	 */
+	function renderActivityTrace(result: StepResult): string {
+		const activities = result.activities;
+		const shown = activities.slice(-ACTIVITY_TRACE_LIMIT);
+		const notes: string[] = [];
+		if (activities.length > shown.length) notes.push(`last ${shown.length} of ${activities.length}`);
+		if (result.childPid != null) notes.push(`child pid ${result.childPid}`);
+		const header = notes.length > 0 ? `## Subagent activity (${notes.join(" · ")})` : "## Subagent activity";
+		if (shown.length === 0) return `${header}\n(none recorded)`;
+		const lines = shown.map((act) => `${activityMark(act.kind)} ${activityPreview(act.kind, act.label)}`);
+		return [header, ...lines].join("\n");
 	}
 
 	function errorResult(message: string) {
