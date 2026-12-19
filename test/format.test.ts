@@ -85,3 +85,23 @@ describe("describeChildEvent", () => {
 		expect(describeChildEvent({ type: "turn_start" })).toBe("turn_start");
 	});
 });
+
+describe("describeChildEvent deltas", () => {
+	it("carries thinking and toolcall deltas", () => {
+		expect(describeChildEvent({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "hmm" } })).toBe('thinking "hmm"');
+		expect(describeChildEvent({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", delta: "{\"q\"" } })).toBe('toolcall "{\\"q\\""');
+	});
+	it("names toolcall_start and marks toolcall_end", () => {
+		expect(describeChildEvent({ type: "message_update", assistantMessageEvent: { type: "toolcall_start", toolName: "pi_search" } })).toBe("toolcall_start pi_search");
+		expect(describeChildEvent({ type: "message_update", assistantMessageEvent: { type: "toolcall_end" } })).toBe("toolcall_end");
+	});
+	it("adds a result preview to tool_execution_end", () => {
+		const line = describeChildEvent({
+			type: "tool_execution_end",
+			toolName: "pi_search",
+			result: { content: [{ type: "text", text: "found 10 results about bayern" }] },
+		});
+		expect(line).toContain("tool_end pi_search");
+		expect(line).toContain("found 10 results");
+	});
+});

@@ -135,6 +135,23 @@ describe("StepEngine.runStep", () => {
 		expect(result.activities.some((a) => a.label === "$ npm test")).toBe(true);
 	});
 
+	it("mirrors child events into an eventSink", async () => {
+		const { engine } = makeEngine({
+			script: (emit) => {
+				emit({ type: "tool_execution_start", toolName: "pi_search", args: { query: "bayern" } });
+				emit({ type: "tool_execution_end", toolName: "pi_search" });
+				emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } });
+				emit({ type: "agent_settled" });
+			},
+		});
+		const lines: string[] = [];
+		await engine.runStep(1, { eventSink: (line) => lines.push(line) });
+		expect(lines.some((l) => l.includes("tool_start pi_search"))).toBe(true);
+		expect(lines.some((l) => l.includes("tool_end pi_search"))).toBe(true);
+		expect(lines.some((l) => l.includes('text "hi"'))).toBe(true);
+		expect(lines.some((l) => l.includes("agent_settled"))).toBe(true);
+	});
+
 	it("enforces a single active step", async () => {
 		const { engine, lastChild } = makeEngine({ autoRelease: false });
 		const first = engine.runStep(1);

@@ -9,6 +9,11 @@
  */
 
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { spawn } from "node:child_process";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { StepEngine, type StepResult } from "./engine.ts";
 import { formatDuration, statusIcon, truncateText } from "./format.ts";
@@ -105,21 +110,34 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 			step: Type.Union([Type.Number(), Type.String()], { description: "Step id (s1, s2, ...) or number (1-based index)" }),
 			task: Type.Optional(Type.String({ description: "Override the step's task text" })),
 			context: Type.Optional(Type.String({ description: "Extra context for the subagent (decisions, review notes, file hints)" })),
-			watch: Type.Optional(Type.Boolean({ description: "Open the live watch overlay while running (default: true in TUI mode)" })),
+			watch: Type.Optional(
+				Type.Union(
+					[Type.Literal("auto"), Type.Literal("overlay"), Type.Literal("window"), Type.Boolean()],
+					{ description: "Visibility during the step: 'auto' (overlay in TUI), 'overlay' (in-TUI live overlay), 'window' (new terminal window via wt), false (none). Default 'auto'." },
+				),
+			),
 		}),
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			if (!plan.getPlan()) {
 				return errorResult("No plan set. Use substeps_plan first.");
 			}
 
-			const watch = params.watch !== false && ctx.mode === "tui";
+			const w = params.watch ?? "auto";
+			const mode =
+				w === false ? "none" :
+				w === "window" ? "window" :
+				w === "overlay" ? "overlay" :
+				ctx.mode === "tui" ? "overlay" : "none";
 
-			// Open the live viewer overlay while the step runs (optional).
-			if (watch) {
+			// Live visibility while the step runs.
+			let eventSink: ((line: string) => void) | undefined;
+			if (mode === "window") {
+				eventSink = openWatcherWindow(ctx);
+			} else if (mode === "overlay") {
 				ctx.ui.notify("Substep running — live watch overlay open (↑/↓ scroll, Esc/q close)", "info");
 				openViewer(ctx);
 			} else {
-				ctx.ui.notify("Substep running (no TUI watch)", "info");
+				ctx.ui.notify("Substep running (no live watch)", "info");
 			}
 
 			const result = await engine.runStep(params.step, {
@@ -127,6 +145,7 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 				context: params.context,
 				signal,
 				cwd: ctx.cwd,
+				eventSink,
 			});
 
 			return {
@@ -242,6 +261,41 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 
 	function errorResult(message: string) {
 		return { content: [{ type: "text", text: `Error: ${message}` }], details: { error: message }, isError: true } as never;
+	}
+
+	/**
+	 * Open a new terminal window (wt.exe) running bin/watch.mjs on a fresh event
+	 * log. Returns the event sink the engine mirrors child events into. Falls
+	 * back to a stderr log if wt is unavailable.
+	 */
+	function openWatcherWindow(ctx: Pick<ExtensionContext, "ui">): (line: string) => void {
+		const dir = join(tmpdir(), "pi-substeps");
+		mkdirSync(dir, { recursive: true });
+		const logFile = join(dir, `run-${Date.now()}.jsonl`);
+		const sink = (line: string): void => {
+			try {
+				appendFileSync(logFile, line + "\n");
+			} catch {
+				/* never break the run */
+			}
+		};
+
+		const watchScript = fileURLToPath(new URL("../bin/watch.mjs", import.meta.url));
+		try {
+			const win = spawn("wt.exe", ["-w", "0", "new-tab", "--title", "pi-substeps watch", process.execPath, watchScript, logFile], {
+				detached: true,
+				stdio: "ignore",
+				shell: false,
+			});
+			win.on("error", (err) => {
+				ctx.ui.notify(`Could not open watch window (${String(err.message ?? err)}); events fall back to the log only`, "warning");
+			});
+			win.unref();
+			ctx.ui.notify(`Substep running — watch window open (log: ${logFile})`, "info");
+		} catch (err) {
+			ctx.ui.notify(`Watch window failed to spawn (${String(err)}); events go to the log only`, "warning");
+		}
+		return sink;
 	}
 
 	/** Open the live overlay for the active (or last) run. Auto-closes when a step finishes. */

@@ -57,6 +57,8 @@ export interface RunStepOptions {
 	tools?: string[];
 	/** Working directory for the child. Defaults to the engine's cwd. */
 	cwd?: string;
+	/** Mirror child events as one-line strings (e.g. a watch window log). */
+	eventSink?: (line: string) => void;
 }
 
 export interface StepEngineDeps {
@@ -141,10 +143,10 @@ export class StepEngine {
 		this.#emit();
 
 		let child: import("./child.ts").ChildHandle | undefined;
-		// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr JSONL-ish lines).
-		const debugSink: ((line: string) => void) | undefined = process.env.PI_SUBSTEPS_DEBUG
-			? (line) => process.stderr.write(line + "\n")
-			: undefined;
+		// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr, or explicit sink).
+		const debugSink: ((line: string) => void) | undefined =
+			options.eventSink ??
+			(process.env.PI_SUBSTEPS_DEBUG ? (line) => process.stderr.write(line + "\n") : undefined);
 		let unsubscribe: (() => void) | undefined;
 		let aborted = false;
 

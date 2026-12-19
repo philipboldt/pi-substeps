@@ -61,7 +61,7 @@ child.stdin.write(JSON.stringify({
 		"Research task. Use the substeps extension. Do exactly this:",
 		"1. Call substeps_plan with goal 'Top 10 news about FC Bayern' and one step:",
 		'   title: "News research", task: "Find the top 10 most recent news items about FC Bayern (football). Use the pi_search or web_search tool to search the web. Report a numbered list with title, source and date, newest first."',
-		"2. Call substeps_step with step: 1.",
+		'2. Call substeps_step with step: 1 and watch: "window".',
 		"3. Print the subagent's final report verbatim and stop. No other tools.",
 	].join("\n"),
 }) + "\n");

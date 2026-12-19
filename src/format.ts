@@ -79,16 +79,35 @@ export function statusIcon(status: "pending" | "running" | "done" | "error" | "a
 export function describeChildEvent(event: { type: string; [key: string]: unknown }): string {
 	switch (event.type) {
 		case "message_update": {
-			const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
-			if (update?.type === "text_delta" && update.delta) return `text ${JSON.stringify(update.delta)}`;
-			return `message_update ${update?.type ?? "?"}`;
+			const update = event.assistantMessageEvent as { type?: string; delta?: string; toolName?: string } | undefined;
+			switch (update?.type) {
+				case "text_delta":
+					return update.delta ? `text ${JSON.stringify(update.delta)}` : "text_delta";
+				case "thinking_delta":
+					return update.delta ? `thinking ${JSON.stringify(update.delta)}` : "thinking_delta";
+				case "toolcall_delta":
+					return update.delta ? `toolcall ${JSON.stringify(update.delta)}` : "toolcall_delta";
+				case "toolcall_start":
+					return `toolcall_start ${update.toolName ?? ""}`.trimEnd();
+				case "toolcall_end":
+					return "toolcall_end";
+				case "thinking_start":
+				case "thinking_end":
+				case "text_start":
+				case "text_end":
+					return update.type;
+				default:
+					return `message_update ${update?.type ?? "?"}`;
+			}
 		}
 		case "tool_execution_start": {
 			const args = JSON.stringify(event.args ?? event.input ?? {});
 			return `tool_start ${String(event.toolName ?? "?")} ${args.length > 300 ? args.slice(0, 300) + "…" : args}`;
 		}
-		case "tool_execution_end":
-			return `tool_end ${String(event.toolName ?? "?")} isError=${String(event.isError ?? false)}`;
+		case "tool_execution_end": {
+			const preview = resultPreview(event.result);
+			return `tool_end ${String(event.toolName ?? "?")} isError=${String(event.isError ?? false)}${preview ? ` ${JSON.stringify(preview)}` : ""}`;
+		}
 		case "agent_settled":
 			return "agent_settled";
 		case "agent_start":
@@ -98,4 +117,18 @@ export function describeChildEvent(event: { type: string; [key: string]: unknown
 		default:
 			return event.type;
 	}
+}
+
+/** Best-effort short text preview of a tool result (for watch logs). */
+function resultPreview(result: unknown): string | undefined {
+	if (!result || typeof result !== "object") return undefined;
+	const content = (result as { content?: unknown }).content;
+	if (!Array.isArray(content)) return undefined;
+	for (const block of content) {
+		if (block && typeof block === "object" && (block as { type?: string }).type === "text" && typeof (block as { text?: string }).text === "string") {
+			const text = (block as { text: string }).text.replace(/\s+/g, " ").trim();
+			return text.length > 240 ? text.slice(0, 240) + "…" : text;
+		}
+	}
+	return undefined;
 }
