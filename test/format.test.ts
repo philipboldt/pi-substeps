@@ -135,4 +135,12 @@ describe("renderSubstepWidgetLines", () => {
 		const lines = renderSubstepWidgetLines({ ...base, status: "done", endedAt: base.startedAt + 1000 }, theme, 100);
 		expect(lines[0]).toMatch(/✓/);
 	});
+	it("shows the managed child pid in the header when present", () => {
+		const lines = renderSubstepWidgetLines({ ...base, childPid: 4321 }, theme, 120);
+		expect(lines[0]).toContain("pid 4321");
+	});
+	it("omits the pid segment when the child exposes none", () => {
+		const lines = renderSubstepWidgetLines(base, theme, 120);
+		expect(lines[0]).not.toContain("pid");
+	});
 });

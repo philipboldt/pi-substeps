@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import substepsExtension from "../src/extension.ts";
+import { sdkChildFactory, type ChildHandle } from "../src/child.ts";
+import substepsExtension, { coerceWatchValue, resolveChildFactory } from "../src/extension.ts";
 
 /** Minimal ExtensionAPI mock: records registrations and lets tests drive tools. */
 function mockPi() {
@@ -46,6 +47,71 @@ function fakeCtx(overrides: Record<string, unknown> = {}) {
 			...overrides,
 		} as never,
 	};
+}
+
+/** Auto-settling fake child (no model, no process): records prompts + dispose. */
+class FakeStepChild implements ChildHandle {
+	prompts: string[] = [];
+	disposed = 0;
+	pid?: number;
+	#listeners = new Set<(event: { type: string }) => void>();
+
+	prompt(text: string): Promise<void> {
+		this.prompts.push(text);
+		queueMicrotask(() => {
+			for (const listener of this.#listeners) listener({ type: "agent_settled" });
+		});
+		return Promise.resolve();
+	}
+	abort(): Promise<void> {
+		return Promise.resolve();
+	}
+	getLastAssistantText(): string | undefined {
+		return "Fake report.";
+	}
+	subscribe(listener: (event: { type: string }) => void): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
+	}
+	dispose(): void {
+		this.disposed += 1;
+	}
+}
+
+/** Extension wired to a fake child factory; returns everything the tests assert on. */
+function makeExtension(childPid?: number) {
+	const { pi, tools, commands } = mockPi();
+	const children: FakeStepChild[] = [];
+	substepsExtension(pi, {
+		createChild: async () => {
+			const child = new FakeStepChild();
+			child.pid = childPid;
+			children.push(child);
+			return child;
+		},
+	});
+	return { pi, tools, commands, children };
+}
+
+/** TUI-mode context that records widgets, overlay opens, and notifications. */
+function fakeTuiCtx() {
+	const notifications: Array<{ message: string; level?: string }> = [];
+	const widgets: string[] = [];
+	let customOpens = 0;
+	const ctx = {
+		mode: "tui",
+		cwd: "C:/tmp/project",
+		ui: {
+			notify: (message: string, level?: string) => notifications.push({ message, level }),
+			setWidget: (id: string) => widgets.push(id),
+			custom: () => {
+				customOpens += 1;
+				return Promise.resolve(undefined);
+			},
+		},
+		sessionManager: { getBranch: () => [] },
+	} as never;
+	return { ctx, notifications, widgets, customOpens: () => customOpens };
 }
 
 describe("substeps extension wiring", () => {
@@ -198,5 +264,126 @@ describe("substeps extension wiring", () => {
 		const result = await fresh.tools.get("substeps_status")!.definition.execute("tc", {}, undefined, undefined, fakeCtx().ctx);
 		expect(result.content[0].text).toContain("Old");
 		expect(result.content[0].text).toContain("[s1] A");
+	});
+});
+
+describe("resolveChildFactory", () => {
+	it("defaults to the managed rpc child factory", () => {
+		const factory = resolveChildFactory({});
+		expect(factory.substepsChildKind).toBe("rpc");
+		expect(typeof factory).toBe("function");
+	});
+
+	it("PI_SUBSTEPS_CHILD=inprocess selects the sdk factory (escape hatch)", () => {
+		const factory = resolveChildFactory({ PI_SUBSTEPS_CHILD: "inprocess" });
+		expect(factory.substepsChildKind).toBe("inprocess");
+		expect(factory).toBe(sdkChildFactory);
+	});
+
+	it("PI_SUBSTEPS_CHILD=rpc stays on the rpc factory", () => {
+		expect(resolveChildFactory({ PI_SUBSTEPS_CHILD: "rpc" }).substepsChildKind).toBe("rpc");
+	});
+
+	it("unknown values fall back to rpc", () => {
+		expect(resolveChildFactory({ PI_SUBSTEPS_CHILD: "nonsense" }).substepsChildKind).toBe("rpc");
+	});
+});
+
+describe("coerceWatchValue", () => {
+	it("coerces the string booleans the parent model emits", () => {
+		expect(coerceWatchValue("False")).toBe(false);
+		expect(coerceWatchValue("True")).toBe(true);
+		expect(coerceWatchValue("false")).toBe(false);
+		expect(coerceWatchValue(" true ")).toBe(true);
+	});
+
+	it("keeps literals, booleans, and unknowns as-is", () => {
+		expect(coerceWatchValue("auto")).toBe("auto");
+		expect(coerceWatchValue("overlay")).toBe("overlay");
+		expect(coerceWatchValue("window")).toBe("window");
+		expect(coerceWatchValue(false)).toBe(false);
+		expect(coerceWatchValue(true)).toBe(true);
+		expect(coerceWatchValue(undefined)).toBeUndefined();
+	});
+});
+
+describe("substeps_step watch coercion and pid display", () => {
+	async function setPlan(tools: Map<string, { definition: any }>, ctx: unknown) {
+		await tools.get("substeps_plan")!.definition.execute(
+			"tc-plan",
+			{ goal: "G", steps: [{ title: "Only", task: "Do it" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+	}
+
+	it("watch:'False' in TUI mode takes the none-path: no widget, no window", async () => {
+		const { tools, children } = makeExtension();
+		const { ctx, notifications, widgets } = fakeTuiCtx();
+		await setPlan(tools, ctx);
+
+		const result = await tools.get("substeps_step")!.definition.execute(
+			"tc-step",
+			{ step: 1, watch: "False" },
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		expect(result.content[0].text).toContain("Step s1");
+		expect(notifications.some((n) => n.message.includes("no live watch"))).toBe(true);
+		expect(notifications.some((n) => n.message.includes("overlay"))).toBe(false);
+		expect(widgets).toEqual([]);
+		expect(children[0].prompts).toHaveLength(1);
+		expect(children[0].disposed).toBe(1);
+	});
+
+	it("watch:'True' in TUI mode takes the overlay path", async () => {
+		const { tools } = makeExtension();
+		const { ctx, notifications, widgets, customOpens } = fakeTuiCtx();
+		await setPlan(tools, ctx);
+
+		await tools.get("substeps_step")!.definition.execute(
+			"tc-step",
+			{ step: 1, watch: "True" },
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		expect(notifications.some((n) => n.message.includes("live watch overlay open"))).toBe(true);
+		expect(widgets).toContain("substeps");
+		expect(customOpens()).toBe(1);
+	});
+
+	it("watch:false stays on the none-path", async () => {
+		const { tools } = makeExtension();
+		const { ctx, notifications, widgets } = fakeTuiCtx();
+		await setPlan(tools, ctx);
+
+		await tools.get("substeps_step")!.definition.execute(
+			"tc-step",
+			{ step: 1, watch: false },
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		expect(notifications.some((n) => n.message.includes("no live watch"))).toBe(true);
+		expect(widgets).toEqual([]);
+	});
+
+	it("the status tool shows the live child pid of a managed run", async () => {
+		const { pi, tools } = makeExtension(4321);
+		const { ctx, notifications } = fakeTuiCtx();
+		void notifications;
+		void pi;
+		await setPlan(tools, ctx);
+
+		await tools.get("substeps_step")!.definition.execute("tc-step", { step: 1, watch: false }, undefined, undefined, ctx);
+
+		const status = await tools.get("substeps_status")!.definition.execute("tc-status", {}, undefined, undefined, ctx);
+		expect(status.content[0].text).toContain("pid 4321");
 	});
 });

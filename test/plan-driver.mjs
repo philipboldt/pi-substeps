@@ -38,7 +38,7 @@ function buildPrompt() {
 			`Use the substeps extension. Do exactly this:`,
 			`1. Call substeps_plan with goal: ${JSON.stringify(plan.goal)} and these ${plan.steps.length} steps (in this order, titles and tasks verbatim):`,
 			...plan.steps.map((s, i) => `${i + 1}. title: "${s.title}"\n   task: ${s.task}`),
-			`2. Call substeps_step with step: ${n} and watch: false.`,
+			`2. Call substeps_step with step: ${n}. (Pass no watch parameter — RPC mode resolves to none.)`,
 		];
 		if (context) {
 			parts.push(

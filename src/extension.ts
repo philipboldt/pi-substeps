@@ -15,6 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+import { sdkChildFactory, type ChildFactory } from "./child.ts";
+import { rpcChildFactory } from "./child-rpc.ts";
 import { StepEngine, type StepResult } from "./engine.ts";
 import { formatDuration, renderSubstepWidgetLines, statusIcon, truncateText } from "./format.ts";
 import { PlanStore } from "./plan.ts";
@@ -50,10 +52,45 @@ function activityPreview(kind: string, label: string): string {
 	return kind === "text" || kind === "thinking" ? `…${flat.slice(-157)}` : `${flat.slice(0, 157)}…`;
 }
 
-export default function substepsExtension(pi: ExtensionAPI): void {
+export type SubstepsChildKind = "rpc" | "inprocess";
+
+/**
+ * Child factory selection: steps run as managed `pi --mode rpc` child
+ * processes by default; `PI_SUBSTEPS_CHILD=inprocess` selects the in-process
+ * SDK session (escape hatch / test mode).
+ */
+export function resolveChildFactory(
+	env: Record<string, string | undefined> = process.env,
+): ChildFactory & { substepsChildKind: SubstepsChildKind } {
+	const kind: SubstepsChildKind = env.PI_SUBSTEPS_CHILD === "inprocess" ? "inprocess" : "rpc";
+	const factory: ChildFactory = kind === "inprocess" ? sdkChildFactory : rpcChildFactory();
+	return Object.assign(factory, { substepsChildKind: kind });
+}
+
+/**
+ * Normalise the `watch` tool param before the mode switch. The parent model
+ * sometimes serialises booleans as strings ("False"/"True" seen in driver
+ * sessions): coerce those, keep anything else as-is.
+ */
+export function coerceWatchValue(value: unknown): "auto" | "overlay" | "window" | boolean {
+	if (typeof value === "string") {
+		const lowered = value.trim().toLowerCase();
+		if (lowered === "false") return false;
+		if (lowered === "true") return true;
+	}
+	return value as "auto" | "overlay" | "window" | boolean;
+}
+
+export interface SubstepsExtensionOptions {
+	/** Child factory override (tests); default resolveChildFactory(process.env). */
+	createChild?: ChildFactory;
+}
+
+export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExtensionOptions = {}): void {
 	const plan = new PlanStore();
 	const engine = new StepEngine({
 		plan,
+		createChild: options.createChild ?? resolveChildFactory(),
 		onPlanChanged: (store) => {
 			try {
 				pi.appendEntry(PLAN_ENTRY_TYPE, store.toJSON());
@@ -140,8 +177,8 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 			context: Type.Optional(Type.String({ description: "Extra context for the subagent (decisions, review notes, file hints)" })),
 			watch: Type.Optional(
 				Type.Union(
-					[Type.Literal("auto"), Type.Literal("overlay"), Type.Literal("window"), Type.Boolean()],
-					{ description: "Visibility during the step: 'auto' (overlay in TUI), 'overlay' (in-TUI live overlay), 'window' (new terminal window via wt), false (none). Default 'auto'." },
+					[Type.Literal("auto"), Type.Literal("overlay"), Type.Literal("window"), Type.Boolean(), Type.String()],
+					{ description: "Visibility during the step: 'auto' (overlay in TUI), 'overlay' (in-TUI live overlay), 'window' (new terminal window via wt), false (none). Default 'auto'. String forms like 'false'/'true' are coerced." },
 				),
 			),
 		}),
@@ -150,7 +187,7 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 				return errorResult("No plan set. Use substeps_plan first.");
 			}
 
-			const w = params.watch ?? "auto";
+			const w = coerceWatchValue(params.watch ?? "auto");
 			const mode =
 				w === false ? "none" :
 				w === "window" ? "window" :
@@ -315,7 +352,8 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 		if (run) {
 			lines.push("");
 			lines.push(
-				`Last run: ${run.stepId} ${run.stepTitle} · ${run.status} · ${formatDuration((run.endedAt ?? Date.now()) - run.startedAt)}`,
+				`Last run: ${run.stepId} ${run.stepTitle} · ${run.status} · ${formatDuration((run.endedAt ?? Date.now()) - run.startedAt)}` +
+					(run.childPid != null ? ` · pid ${run.childPid}` : ""),
 			);
 		}
 		lines.push("", "Run a step: substeps_step { step: 1 }. Watch: /substeps watch or ctrl+w.");

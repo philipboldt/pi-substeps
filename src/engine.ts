@@ -35,6 +35,8 @@ export interface RunHandle {
 	error?: string;
 	startedAt: number;
 	endedAt?: number;
+	/** OS pid of the managed child process, when the child exposes one (rpc factory). */
+	childPid?: number;
 	/** Bumped on every change so renderers can cheaply detect updates. */
 	revision: number;
 }
@@ -177,6 +179,10 @@ export class StepEngine {
 				tools: options.tools,
 			});
 			this.#activeChild = child;
+
+			// Managed children (rpc factory) expose their OS pid: show it in the
+			// manager surfaces (widget, overlay, status) before anything else fires.
+			if (typeof child.pid === "number") handle.childPid = child.pid;
 
 			unsubscribe = child.subscribe((event) => {
 				this.#recordActivity(handle, event);

@@ -152,6 +152,16 @@ describe("SubstepViewer", () => {
 		expect(viewer.renderLines(80).join("\n")).toContain("$ tool-one");
 	});
 
+	it("shows the child pid in the run header", () => {
+		const { viewer } = makeViewer(makeRun({ childPid: 4321 }), 15);
+		expect(viewer.renderLines(80).join("\n")).toContain("pid 4321");
+	});
+
+	it("omits the pid segment when the child exposes none", () => {
+		const { viewer } = makeViewer(makeRun(), 15);
+		expect(viewer.renderLines(80).join("\n")).not.toContain("pid");
+	});
+
 	it("coalesces long labels", () => {
 		const run = makeRun({
 			activities: [{ at: 0, kind: "text", label: "y".repeat(600) }],

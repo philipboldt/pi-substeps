@@ -141,6 +141,8 @@ export interface WidgetRun {
 	activities: Array<{ kind: string; label: string }>;
 	startedAt: number;
 	endedAt?: number;
+	/** Managed child process pid, shown in the header when present. */
+	childPid?: number;
 }
 
 /** Render the live substeps widget: header line + last few activities. */
@@ -153,7 +155,8 @@ export function renderSubstepWidgetLines(
 	const icon = run.status === "running" ? "▶" : run.status === "done" ? "✓" : run.status === "error" ? "✗" : "⊘";
 	const color = run.status === "running" ? "warning" : run.status === "error" ? "error" : "success";
 	const lines = [
-		`${theme.fg(color, icon)} ${theme.fg("accent", `substep ${run.stepId}`)} · ${run.stepTitle} · ${elapsed}`,
+		`${theme.fg(color, icon)} ${theme.fg("accent", `substep ${run.stepId}`)} · ${run.stepTitle} · ${elapsed}` +
+			(run.childPid != null ? ` · pid ${run.childPid}` : ""),
 	];
 	for (const act of run.activities.slice(-4)) {
 		const raw = act.kind === "text" && act.label.length > 120 ? "…" + act.label.slice(-120) : act.label;

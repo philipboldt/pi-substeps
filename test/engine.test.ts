@@ -9,6 +9,8 @@ class FakeChild implements ChildHandle {
 	aborted = 0;
 	disposed = 0;
 	text = "Fake final report.";
+	/** Set to simulate a managed child process exposing its OS pid. */
+	pid?: number;
 	#listeners = new Set<(event: ChildEvent) => void>();
 	#gate: Promise<void>;
 	#release!: () => void;
@@ -228,6 +230,28 @@ describe("StepEngine.runStep", () => {
 		children[0].release();
 		await run;
 		expect(children[0].disposed).toBe(1);
+	});
+
+	it("propagates childPid from the child handle onto the run handle", async () => {
+		const plan = new PlanStore();
+		plan.setPlan("Goal", [{ title: "Step one", task: "Do it" }]);
+		const child = new FakeChild();
+		child.pid = 9876;
+		const engine = new StepEngine({ plan, createChild: async () => child });
+
+		const seen: Array<number | undefined> = [];
+		engine.onUpdate((handle) => seen.push(handle.childPid));
+
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(engine.last?.childPid).toBe(9876);
+		expect(seen).toContain(9876);
+	});
+
+	it("leaves childPid undefined for children without a pid", async () => {
+		const { engine } = makeEngine();
+		await engine.runStep(1);
+		expect(engine.last?.childPid).toBeUndefined();
 	});
 
 	it("throws helpful errors without a plan or unknown step", async () => {

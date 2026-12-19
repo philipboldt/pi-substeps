@@ -157,7 +157,14 @@ export interface RpcChildFactoryOptions {
 	runsDir?: string;
 	/** CLI path override (tests); default resolveCliPath(). */
 	cliPath?: string;
+	/** Liveness probe for the settle sweep; default process.kill(pid, 0). */
+	isAlive?: (pid: number) => boolean;
+	/** Grace period after agent_settled before the settle sweep; default 2 s. */
+	settleGraceMs?: number;
 }
+
+/** Grace period after `agent_settled` before the orphan sweep forces a kill. */
+const SETTLE_GRACE_MS = 2_000;
 
 /** Prompt ids must be unique per RPC session; a module counter is enough. */
 let promptCounter = 0;
@@ -197,18 +204,29 @@ export function rpcChildFactory(opts: RpcChildFactoryOptions = {}): ChildFactory
 			kill,
 			runsDir,
 			cwd: options.cwd,
+			isAlive: opts.isAlive ?? defaultIsAlive,
+			settleGraceMs: opts.settleGraceMs ?? SETTLE_GRACE_MS,
 		});
 	};
 }
 
 function createRpcHandle(
 	child: ChildProcess,
-	ctx: { pid?: number; kill: (pid: number) => Promise<void>; runsDir: string; cwd?: string },
+	ctx: {
+		pid?: number;
+		kill: (pid: number) => Promise<void>;
+		runsDir: string;
+		cwd?: string;
+		isAlive: (pid: number) => boolean;
+		settleGraceMs: number;
+	},
 ): ChildHandle {
 	const listeners = new Set<(event: ChildEvent) => void>();
 	let buffer = "";
 	let assistantText = "";
 	let disposed = false;
+	let exited = false;
+	let sweepScheduled = false;
 	let pending: { resolve: () => void; reject: (error: Error) => void } | undefined;
 
 	const recordPath = ctx.pid != null ? join(ctx.runsDir, `child-${ctx.pid}.pid`) : undefined;
@@ -220,6 +238,24 @@ function createRpcHandle(
 			/* pid records are best-effort */
 		}
 	}
+
+	/**
+	 * Settle hygiene: the child may outlive `agent_settled` briefly (stream
+	 * flush, late tool cleanup). After a 2 s grace, dispose the handle (tree
+	 * kill + pid-record cleanup) if nobody did yet; force-kill again if the
+	 * process is somehow still alive. No orphans by design.
+	 */
+	const scheduleSettleSweep = (): void => {
+		if (sweepScheduled || ctx.pid == null) return;
+		sweepScheduled = true;
+		const pid = ctx.pid;
+		const timer = setTimeout(() => {
+			if (disposed || exited) return;
+			handle.dispose();
+			if (ctx.isAlive(pid)) void ctx.kill(pid);
+		}, ctx.settleGraceMs);
+		timer.unref?.();
+	};
 
 	const onStdoutData = (chunk: Buffer | string): void => {
 		buffer += typeof chunk === "string" ? chunk : chunk.toString();
@@ -264,11 +300,13 @@ function createRpcHandle(
 				const settle = pending;
 				pending = undefined;
 				settle.resolve();
+				scheduleSettleSweep();
 			}
 		}
 	};
 
 	const onExit = (code: number | null): void => {
+		exited = true;
 		if (pending) {
 			const settle = pending;
 			pending = undefined;

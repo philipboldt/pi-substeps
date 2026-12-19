@@ -125,7 +125,7 @@ export class SubstepViewer {
 			const icon = run.status === "running" ? "⏳" : statusIcon(run.status);
 			out.push(
 				`${icon} ${theme.fg("accent", run.stepId)} ${truncateToWidth(run.stepTitle, Math.max(10, width - 20))}  ` +
-					theme.fg("dim", `${run.status} · ${elapsed}`),
+					theme.fg("dim", `${run.status} · ${elapsed}${run.childPid != null ? ` · pid ${run.childPid}` : ""}`),
 			);
 		}
 		out.push(theme.fg("dim", "─".repeat(Math.min(width, 60))));

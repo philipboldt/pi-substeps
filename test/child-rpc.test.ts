@@ -42,7 +42,7 @@ class FakeChildProcess extends EventEmitter {
 	}
 }
 
-function makeFactory() {
+function makeFactory(overrides?: { isAlive?: (pid: number) => boolean }) {
 	const children: FakeChildProcess[] = [];
 	const spawnCalls: Array<{ command: string; args: string[]; options: SpawnOptions }> = [];
 	const killed: number[] = [];
@@ -54,6 +54,7 @@ function makeFactory() {
 		kill: async (pid: number) => {
 			killed.push(pid);
 		},
+		isAlive: overrides?.isAlive ?? (() => true),
 		spawn: (command: string, args: string[], options: SpawnOptions) => {
 			spawnCalls.push({ command, args, options });
 			const child = new FakeChildProcess();
@@ -236,6 +237,84 @@ describe("rpcChildFactory", () => {
 		expect(killed).toEqual([4321]);
 
 		child.dispose();
+		rmSync(runsDir, { recursive: true, force: true });
+	});
+});
+
+describe("rpcChildFactory settle sweep", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("sweeps after the grace period: disposes and force-kills a still-alive child", async () => {
+		vi.useFakeTimers();
+		const { factory, children, killed, runsDir } = makeFactory({ isAlive: () => true });
+		const child = await factory({});
+		const fake = children[0];
+		const recordPath = join(runsDir, `child-${fake.pid}.pid`);
+
+		const run = child.prompt("go");
+		fake.emitLine({ type: "agent_settled" });
+		await run;
+
+		// Settled, but nobody disposed yet: nothing killed during the grace.
+		expect(killed).toEqual([]);
+
+		vi.advanceTimersByTime(2_000);
+		// Sweep: dispose (tree-kill + record cleanup) + force kill (still alive).
+		expect(killed).toEqual([4321, 4321]);
+		expect(existsSync(recordPath)).toBe(false);
+
+		rmSync(runsDir, { recursive: true, force: true });
+	});
+
+	it("single kill when the process died within the grace period", async () => {
+		vi.useFakeTimers();
+		const { factory, children, killed, runsDir } = makeFactory({ isAlive: () => false });
+		const child = await factory({});
+		const fake = children[0];
+
+		const run = child.prompt("go");
+		fake.emitLine({ type: "agent_settled" });
+		await run;
+
+		vi.advanceTimersByTime(2_000);
+		expect(killed).toEqual([4321]); // dispose kill only; probe says dead
+
+		rmSync(runsDir, { recursive: true, force: true });
+	});
+
+	it("skips the sweep when the handle was disposed before the grace elapsed", async () => {
+		vi.useFakeTimers();
+		const { factory, children, killed, runsDir } = makeFactory();
+		const child = await factory({});
+		const fake = children[0];
+
+		const run = child.prompt("go");
+		fake.emitLine({ type: "agent_settled" });
+		await run;
+		child.dispose(); // e.g. the engine's finally block
+
+		vi.advanceTimersByTime(5_000);
+		expect(killed).toEqual([4321]); // dispose kill only, no sweep double-kill
+
+		rmSync(runsDir, { recursive: true, force: true });
+	});
+
+	it("skips the sweep when the child process exited on its own", async () => {
+		vi.useFakeTimers();
+		const { factory, children, killed, runsDir } = makeFactory();
+		const child = await factory({});
+		const fake = children[0];
+
+		const run = child.prompt("go");
+		fake.emitLine({ type: "agent_settled" });
+		await run;
+		fake.exit(0);
+
+		vi.advanceTimersByTime(5_000);
+		expect(killed).toEqual([]);
+
 		rmSync(runsDir, { recursive: true, force: true });
 	});
 });
