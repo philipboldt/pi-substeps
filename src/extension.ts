@@ -20,6 +20,7 @@ import { defaultRunsDir, pruneRunLogs, reconcileOrphans, rpcChildFactory } from 
 import { StepEngine, type StepResult } from "./engine.ts";
 import { formatDuration, renderSubstepWidgetLines, statusIcon, truncateText } from "./format.ts";
 import { PlanStore } from "./plan.ts";
+import { createProgressEmitter } from "./progress.ts";
 import { createSubstepViewerComponent } from "./viewer.ts";
 
 const PLAN_ENTRY_TYPE = "substeps-plan";
@@ -232,6 +233,22 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 				ctx.ui.notify("Substep running (no live watch)", "info");
 			}
 
+			// Live progress channel: child events already reach this process
+			// push-based; forward them as one notify line per meaningful moment.
+			// TUI: notification. RPC: lands as extension_ui_request (method=notify)
+			// on the manager's stdout stream → driver/manager chat sees live progress.
+			const emitter = createProgressEmitter({
+				getStepId: () => engine.active?.stepId ?? engine.last?.stepId ?? "s?",
+				emit: (line) => {
+					try {
+						ctx.ui.notify(line, "info");
+					} catch {
+						/* progress must never break the run */
+					}
+				},
+			});
+			const unsubProgress = engine.onEvent((_handle, event) => emitter.onEvent(event));
+
 			// Live stream under the prompt: mirror engine updates into the tool
 			// call's own inline rendering (same mechanism as pi's subagent example).
 			const unsubLive = engine.onUpdate((handle) => {
@@ -258,6 +275,8 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 				});
 			} finally {
 				unsubLive();
+				unsubProgress();
+				emitter.flush();
 			}
 
 			return {

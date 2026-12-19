@@ -44,6 +44,30 @@ By default each step runs in **one managed child process** —
 - Verify end-to-end: `node test/e2e-managed-child.mjs` — spawns a real child,
   checks the OS process list, the pid record lifecycle, and orphan cleanup.
 
+## Live progress channel
+
+The manager doesn't poll: the child's events already reach the manager
+**process** push-based over the stdout NDJSON pipe, and a progress emitter
+(`src/progress.ts`) forwards them as one line per meaningful moment via
+`ctx.ui.notify`:
+
+```
+s3 · ⏳ bash ($ npm test)
+s3 · ✓ bash done
+s3 · 🧠 thinking…
+s3 · ❯ …the tail of what the subagent just wrote
+s3 · ↻ turn 2 done
+```
+
+Tool start/end/turn events queue immediately; text/thinking deltas are
+batched. Throttled to max ~1 line per 1.5 s, capped at 120 lines per run.
+In TUI the lines show as notifications; in RPC/chat mode pi turns each into
+an `extension_ui_request` (method=notify) on the manager's stdout stream —
+so `node test/plan-driver.mjs …` prints them live as `[progress]` lines (plus
+`[live]` lines from the progressive `tool_execution_update` of the step tool
+call), and `tail -f` IS the live view. The step tool result remains the source
+of truth; the channel is pure observability.
+
 ## Tools
 
 | Tool | Purpose |

@@ -549,3 +549,48 @@ describe("step result activity trace (manager-chat visibility)", () => {
 		expect((result.details as { pid?: number }).pid).toBeUndefined();
 	});
 });
+
+describe("substeps progress channel (live notify lines)", () => {
+	/** Run one step against a fake child replaying canned events; return the recorded notifications. */
+	async function runWithNotifications(events: Array<{ type: string; [key: string]: unknown }>) {
+		const { tools } = makeExtension(undefined, events);
+		const { ctx } = fakeCtx();
+		await tools.get("substeps_plan")!.definition.execute(
+			"tc-plan",
+			{ goal: "G", steps: [{ title: "Only", task: "Do it" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const { ctx: stepCtx, notifications } = fakeCtx();
+		await tools.get("substeps_step")!.definition.execute("tc-step", { step: 1, watch: false }, undefined, undefined, stepCtx);
+		return notifications.map((n) => n.message);
+	}
+
+	it("forwards child events as 'sN · ' progress notify lines during a run", async () => {
+		const messages = await runWithNotifications([
+			{ type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } },
+			{ type: "tool_execution_end", toolName: "bash", isError: false },
+			{ type: "turn_end" },
+			{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "pong" } },
+		]);
+
+		const progress = messages.filter((m) => /^s1 · /.test(m));
+		expect(progress).toEqual([
+			"s1 · ⏳ bash ($ npm test)",
+			"s1 · ✓ bash done",
+			"s1 · ↻ turn 1 done",
+			"s1 · ❯ pong",
+		]);
+		// The watch hint notification is unaffected (driver filter keeps it quiet).
+		expect(messages.some((m) => m.includes("no live watch"))).toBe(true);
+	});
+
+	it("thinking deltas surface as a batched '🧠 thinking…' line", async () => {
+		const messages = await runWithNotifications([
+			{ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "hmm" } },
+			{ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: " let me think" } },
+		]);
+		expect(messages).toContain("s1 · 🧠 thinking…");
+	});
+});

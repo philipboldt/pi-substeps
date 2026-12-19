@@ -7,10 +7,13 @@
 //   node test/plan-driver.mjs prompt <file>        # send an arbitrary prompt to the session
 //
 // The inner pi session is the "parent": it calls substeps_plan / substeps_step.
-// This driver only feeds prompts, mirrors substeps_* tool events, and prints the
+// This driver only feeds prompts, mirrors substeps_* tool events, prints the
+// substeps progress-notify lines and progressive tool updates LIVE as they
+// arrive (so `tail -f` IS the live view — no sleep polling), and prints the
 // step report (from the tool_execution_end result) for the OUTER orchestrator.
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { liveToolUpdateText, progressNotifyText } from "./driver-lines.mjs";
 
 const CLI = "C:/Users/phili/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
 const EXT = "C:/Users/phili/pi_agent";
@@ -107,6 +110,12 @@ child.stdout.on("data", (chunk) => {
 			const args = JSON.stringify(rec.args ?? {}).slice(0, 200);
 			console.log(`[tool] ${rec.toolName} ${args}`);
 		}
+		// Live progress channel: forward the manager's substeps progress lines
+		// (extension_ui_request notify) and progressive tool content as they arrive.
+		const progress = progressNotifyText(rec);
+		if (progress) console.log(`[progress] ${progress}`);
+		const live = liveToolUpdateText(rec);
+		if (live) console.log(`[live] ${live}`);
 		if (rec.type === "tool_execution_end" && rec.toolName?.startsWith("substeps_")) {
 			const text = (rec.result?.content ?? [])
 				.filter((b) => b?.type === "text")
