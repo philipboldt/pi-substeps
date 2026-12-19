@@ -22,6 +22,8 @@ export interface ChildHandle {
 	getLastAssistantText(): string | undefined;
 	subscribe(listener: (event: ChildEvent) => void): () => void;
 	dispose(): void;
+	/** OS pid of the child, when the child is a managed process (rpc factory). */
+	pid?: number;
 }
 
 export interface CreateChildOptions {
