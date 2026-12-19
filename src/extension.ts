@@ -16,7 +16,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { sdkChildFactory, type ChildFactory } from "./child.ts";
-import { defaultRunsDir, pruneRunLogs, reconcileOrphans, rpcChildFactory } from "./child-rpc.ts";
+import { pruneRunLogs, reconcileOrphans, rpcChildFactory } from "./child-rpc.ts";
+import { childBackend, type ChildBackend, runsDir } from "./config.ts";
 import { StepEngine, type StepResult } from "./engine.ts";
 import { formatDuration, renderSubstepWidgetLines, statusIcon, truncateText } from "./format.ts";
 import { PlanStore } from "./plan.ts";
@@ -56,17 +57,17 @@ function activityPreview(kind: string, label: string): string {
 	return kind === "text" || kind === "thinking" ? `…${flat.slice(-157)}` : `${flat.slice(0, 157)}…`;
 }
 
-export type SubstepsChildKind = "rpc" | "inprocess";
+export type SubstepsChildKind = ChildBackend;
 
 /**
  * Child factory selection: steps run as managed `pi --mode rpc` child
  * processes by default; `PI_SUBSTEPS_CHILD=inprocess` selects the in-process
- * SDK session (escape hatch / test mode).
+ * SDK session (escape hatch / test mode). See config.ts.
  */
 export function resolveChildFactory(
 	env: Record<string, string | undefined> = process.env,
 ): ChildFactory & { substepsChildKind: SubstepsChildKind } {
-	const kind: SubstepsChildKind = env.PI_SUBSTEPS_CHILD === "inprocess" ? "inprocess" : "rpc";
+	const kind: SubstepsChildKind = childBackend(env);
 	const factory: ChildFactory = kind === "inprocess" ? sdkChildFactory : rpcChildFactory();
 	return Object.assign(factory, { substepsChildKind: kind });
 }
@@ -140,7 +141,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 		// from earlier sessions (pid alive + record older than this session
 		// start) and delete their pid records. Bounded, best-effort.
 		try {
-			await reconcileOrphans(options.runsDir ?? defaultRunsDir(), {
+			await reconcileOrphans(options.runsDir ?? runsDir(), {
 				now: sessionStartedAt,
 				aliveProbe: options.aliveProbe,
 				kill: options.reconcileKill,

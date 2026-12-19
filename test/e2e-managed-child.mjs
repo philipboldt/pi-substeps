@@ -19,22 +19,12 @@ import { existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveCliPath } from "../src/cli-path.ts"; // node type-stripping; honors PI_SUBSTEPS_CLI
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const TIMEOUT_MS = Number(process.env.PI_E2E_TIMEOUT ?? 240_000);
 const POLL_INTERVAL_MS = 400;
 const RUNS_DIR = join(tmpdir(), "pi-substeps", "runs");
-
-// --- pi CLI resolution (same strategy as src/child-rpc.ts resolveCliPath) ---
-
-function resolveCliPath() {
-	let dir = TEST_DIR;
-	for (let depth = 0; depth < 12 && dir !== dirname(dir); depth += 1, dir = dirname(dir)) {
-		const candidate = join(dir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
-		if (existsSync(candidate)) return candidate;
-	}
-	throw new Error("pi-coding-agent/dist/bundle/cli.js not found walking up from the test dir");
-}
 
 // --- OS process-list polling -------------------------------------------------
 

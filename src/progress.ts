@@ -27,13 +27,19 @@
  */
 
 import type { ChildEvent } from "./child.ts";
+import {
+	DEFAULT_PROGRESS_MAX_LINES,
+	DEFAULT_PROGRESS_THROTTLE_MS,
+	progressMaxLines,
+	progressThrottleMs,
+} from "./config.ts";
 import { formatToolCall } from "./format.ts";
 
-/** Max one progress line per this many milliseconds. */
-export const PROGRESS_THROTTLE_MS = 1_500;
+/** Max one progress line per this many milliseconds (default; env: PI_SUBSTEPS_PROGRESS_THROTTLE_MS). */
+export const PROGRESS_THROTTLE_MS = DEFAULT_PROGRESS_THROTTLE_MS;
 
-/** Hard cap of progress lines per run. */
-export const PROGRESS_MAX_LINES = 120;
+/** Hard cap of progress lines per run (default; env: PI_SUBSTEPS_PROGRESS_MAX_LINES). */
+export const PROGRESS_MAX_LINES = DEFAULT_PROGRESS_MAX_LINES;
 
 /** Batched text is truncated to this tail (chars) for the notify line. */
 const TEXT_TAIL_CHARS = 80;
@@ -79,8 +85,8 @@ function textTail(text: string): string {
 }
 
 export function createProgressEmitter(opts: ProgressEmitterOptions): ProgressEmitter {
-	const throttleMs = opts.throttleMs ?? PROGRESS_THROTTLE_MS;
-	const maxLines = opts.maxLines ?? PROGRESS_MAX_LINES;
+	const throttleMs = opts.throttleMs ?? progressThrottleMs();
+	const maxLines = opts.maxLines ?? progressMaxLines();
 	const now = opts.now ?? Date.now;
 	const schedule = opts.schedule ?? defaultSchedule;
 

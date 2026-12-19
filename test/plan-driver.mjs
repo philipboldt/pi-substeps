@@ -13,9 +13,10 @@
 // step report (from the tool_execution_end result) for the OUTER orchestrator.
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { resolveCliPath } from "../src/cli-path.ts"; // node type-stripping; honors PI_SUBSTEPS_CLI
 import { liveToolUpdateText, progressNotifyText } from "./driver-lines.mjs";
 
-const CLI = "C:/Users/phili/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+const CLI = resolveCliPath();
 const EXT = "C:/Users/phili/pi_agent";
 const SESSION_ID = "pi-substeps-driver";
 const TIMEOUT_MS = Number(process.env.PI_DRIVER_TIMEOUT ?? 30 * 60_000);

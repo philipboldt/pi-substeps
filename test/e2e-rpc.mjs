@@ -2,8 +2,9 @@
 // makes the model plan + run one substeps_step. Verifies tool calls happen and
 // the step child session produces output. Run: node test/e2e-rpc.mjs
 import { spawn } from "node:child_process";
+import { resolveCliPath } from "../src/cli-path.ts"; // node type-stripping; honors PI_SUBSTEPS_CLI
 
-const CLI = "C:/Users/phili/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+const CLI = resolveCliPath();
 const EXT = "C:/Users/phili/pi_agent";
 
 const child = spawn(process.execPath, [CLI, "--mode", "rpc", "--no-session", "-e", EXT], {

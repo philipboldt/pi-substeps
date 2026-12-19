@@ -4,8 +4,9 @@
 // those lines through the shared stream renderer (bin/stream-render.mjs).
 import { spawn } from "node:child_process";
 import { createStreamRenderer } from "../bin/stream-render.mjs";
+import { resolveCliPath } from "../src/cli-path.ts"; // node type-stripping; honors PI_SUBSTEPS_CLI
 
-const CLI = "C:/Users/phili/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js";
+const CLI = resolveCliPath();
 const EXT = "C:/Users/phili/pi_agent";
 const WIDTH = Math.min(process.stdout.columns ?? 100, 120);
 

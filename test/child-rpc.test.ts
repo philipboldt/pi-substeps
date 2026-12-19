@@ -9,7 +9,6 @@ import {
 	killTree,
 	pruneRunLogs,
 	reconcileOrphans,
-	resolveCliPath,
 	rpcChildFactory,
 	WATCH_LOG_MAX_AGE_MS,
 	type KillRunner,
@@ -384,14 +383,6 @@ describe("killTree", () => {
 	});
 });
 
-describe("resolveCliPath", () => {
-	it("resolves the pi CLI bundle from the consumer tree", () => {
-		const cli = resolveCliPath();
-		expect(cli).toBeTruthy();
-		expect(existsSync(cli)).toBe(true);
-		expect(cli.replace(/\\/g, "/")).toMatch(/pi-coding-agent[\\/]dist[\\/]bundle[\\/]cli\.js$/);
-	});
-});
 describe("reconcileOrphans", () => {
 	const cleanupDirs: string[] = [];
 	afterEach(() => {

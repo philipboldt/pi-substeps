@@ -21,13 +21,14 @@
 
 import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ChildEvent, ChildFactory, ChildHandle, CreateChildOptions } from "./child.ts";
 import { SUBSTEPS_TOOL_NAMES } from "./child.ts";
+import { resolveCliPath } from "./cli-path.ts";
+import { runsDir as configRunsDir, settleGraceMs as configSettleGraceMs } from "./config.ts";
+
+export { resolveCliPath } from "./cli-path.ts";
 
 /** Grace period before escalating SIGTERM → SIGKILL on posix. */
 const KILL_GRACE_MS = 5_000;
@@ -157,9 +158,9 @@ export function killTree(
 	return Promise.resolve();
 }
 
-/** Default runs directory for pid records (orphan reconciliation input). */
+/** Default runs directory for pid records (orphan reconciliation input); PI_SUBSTEPS_RUNS_DIR overrides. */
 export function defaultRunsDir(): string {
-	return join(tmpdir(), "pi-substeps", "runs");
+	return configRunsDir();
 }
 
 /** Cap on pid records scanned per reconciliation (bounded boot sweep). */
@@ -290,49 +291,6 @@ export function pruneRunLogs(dir: string, opts: { now?: number; maxAgeMs?: numbe
 	return removed;
 }
 
-/**
- * Locate the pi CLI bundle (cli.js). The package `exports` map does not
- * expose dist/bundle/cli.js (and is import-only, so CJS createRequire can
- * not even resolve "."), so: try the exact subpath, then resolve the
- * package entry and walk to dist/bundle/cli.js, then walk up the directory
- * tree looking for node_modules/@earendil-works/pi-coding-agent, then accept
- * process.argv[1] if it IS the bundle. Throws a clear error otherwise.
- */
-export function resolveCliPath(): string {
-	const require_ = createRequire(import.meta.url);
-	const candidates: string[] = [];
-	try {
-		candidates.push(require_.resolve("@earendil-works/pi-coding-agent/dist/bundle/cli.js"));
-	} catch {
-		/* not exported — fall through to the entry-based candidate */
-	}
-	try {
-		const entry = require_.resolve("@earendil-works/pi-coding-agent");
-		candidates.push(join(dirname(entry), "bundle", "cli.js"));
-	} catch {
-		/* package not resolvable from here (import-only exports) */
-	}
-	try {
-		let dir = dirname(fileURLToPath(import.meta.url));
-		for (let depth = 0; depth < 12 && dir !== dirname(dir); depth += 1, dir = dirname(dir)) {
-			candidates.push(join(dir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"));
-		}
-	} catch {
-		/* non-file URL — skip the walk */
-	}
-	for (const candidate of candidates) {
-		if (candidate && existsSync(candidate)) return candidate;
-	}
-	const argv1 = process.argv[1];
-	if (argv1 && /[\\/]pi-coding-agent[\\/]dist[\\/]bundle[\\/]cli\.js$/.test(argv1) && existsSync(argv1)) {
-		return argv1;
-	}
-	throw new Error(
-		"pi-substeps: could not locate the pi CLI bundle (dist/bundle/cli.js). " +
-			"Install or link @earendil-works/pi-coding-agent so it is resolvable from this extension.",
-	);
-}
-
 export interface RpcChildFactoryOptions {
 	/** Injected for tests: (command, args, options) => fake child process. */
 	spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
@@ -344,12 +302,9 @@ export interface RpcChildFactoryOptions {
 	cliPath?: string;
 	/** Liveness probe for the settle sweep; default process.kill(pid, 0). */
 	isAlive?: (pid: number) => boolean;
-	/** Grace period after agent_settled before the settle sweep; default 2 s. */
+	/** Grace period after agent_settled before the settle sweep; default config.settleGraceMs() (2 s). */
 	settleGraceMs?: number;
 }
-
-/** Grace period after `agent_settled` before the orphan sweep forces a kill. */
-const SETTLE_GRACE_MS = 2_000;
 
 /** Prompt ids must be unique per RPC session; a module counter is enough. */
 let promptCounter = 0;
@@ -390,7 +345,7 @@ export function rpcChildFactory(opts: RpcChildFactoryOptions = {}): ChildFactory
 			runsDir,
 			cwd: options.cwd,
 			isAlive: opts.isAlive ?? defaultIsAlive,
-			settleGraceMs: opts.settleGraceMs ?? SETTLE_GRACE_MS,
+			settleGraceMs: opts.settleGraceMs ?? configSettleGraceMs(),
 		});
 	};
 }

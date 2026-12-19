@@ -1,0 +1,73 @@
+/**
+ * Typed env access + defaults — the single doc point for PI_SUBSTEPS_* config.
+ *
+ * Every value is a plain function reading `process.env` at call time (no
+ * module-level caching), so swapping process.env between calls takes effect.
+ * Each function also accepts an explicit env record for DI-style tests.
+ *
+ * Known variables:
+ *   PI_SUBSTEPS_CHILD                     inprocess | rpc (default rpc)
+ *   PI_SUBSTEPS_RUNS_DIR                  pid-record dir (default tmpdir/pi-substeps/runs)
+ *   PI_SUBSTEPS_SETTLE_GRACE_MS           settle sweep grace (default 2000)
+ *   PI_SUBSTEPS_PROGRESS_THROTTLE_MS      progress line throttle (default 1500)
+ *   PI_SUBSTEPS_PROGRESS_MAX_LINES        progress line cap per run (default 120)
+ *   PI_SUBSTEPS_CLI                       pi CLI bundle path (see cli-path.ts)
+ *   PI_SUBSTEPS_DEBUG                     1 → mirror child events to stderr (engine.ts)
+ */
+
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+/** Which child backend runs a step: managed RPC process (default) or in-process SDK. */
+export type ChildBackend = "rpc" | "inprocess";
+
+/**
+ * Child factory selection: `PI_SUBSTEPS_CHILD=inprocess` selects the in-process
+ * SDK session (escape hatch / test mode); anything else (unset included) is rpc.
+ */
+export function childBackend(env: Record<string, string | undefined> = process.env): ChildBackend {
+	return env.PI_SUBSTEPS_CHILD === "inprocess" ? "inprocess" : "rpc";
+}
+
+/** Default runs directory when PI_SUBSTEPS_RUNS_DIR is unset: tmpdir/pi-substeps/runs. */
+export function defaultRunsDir(): string {
+	return join(tmpdir(), "pi-substeps", "runs");
+}
+
+/** Directory for child pid records (orphan reconciliation input); PI_SUBSTEPS_RUNS_DIR overrides. */
+export function runsDir(env: Record<string, string | undefined> = process.env): string {
+	const override = env.PI_SUBSTEPS_RUNS_DIR?.trim();
+	return override ? override : defaultRunsDir();
+}
+
+/** Parse a positive-integer env override; unset/blank/invalid falls back to `fallback`. */
+function envPositiveInt(env: Record<string, string | undefined>, name: string, fallback: number): number {
+	const raw = env[name]?.trim();
+	if (!raw) return fallback;
+	const n = Number(raw);
+	return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+/** Default grace period after `agent_settled` before the settle sweep force-kills. */
+export const DEFAULT_SETTLE_GRACE_MS = 2_000;
+
+/** Grace period after `agent_settled` before the settle sweep forces a kill. */
+export function settleGraceMs(env: Record<string, string | undefined> = process.env): number {
+	return envPositiveInt(env, "PI_SUBSTEPS_SETTLE_GRACE_MS", DEFAULT_SETTLE_GRACE_MS);
+}
+
+/** Default throttle window of the live progress channel: 1500 ms. */
+export const DEFAULT_PROGRESS_THROTTLE_MS = 1_500;
+
+/** Throttle window: max ~1 progress line per this many ms. */
+export function progressThrottleMs(env: Record<string, string | undefined> = process.env): number {
+	return envPositiveInt(env, "PI_SUBSTEPS_PROGRESS_THROTTLE_MS", DEFAULT_PROGRESS_THROTTLE_MS);
+}
+
+/** Default hard cap of progress lines per run: 120. */
+export const DEFAULT_PROGRESS_MAX_LINES = 120;
+
+/** Hard cap of emitted progress lines per run. */
+export function progressMaxLines(env: Record<string, string | undefined> = process.env): number {
+	return envPositiveInt(env, "PI_SUBSTEPS_PROGRESS_MAX_LINES", DEFAULT_PROGRESS_MAX_LINES);
+}
