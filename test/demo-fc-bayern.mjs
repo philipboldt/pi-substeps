@@ -30,6 +30,12 @@ child.stdout.on("data", (chunk) => {
 		if (rec.type === "tool_execution_end" && rec.toolName?.startsWith("substeps_")) {
 			console.log(`[tool-end] ${rec.toolName} isError=${rec.isError ?? false}`);
 		}
+		if (rec.type === "tool_execution_start" || rec.type === "tool_execution_end" || rec.type?.startsWith("turn_")) {
+			console.log(`[substeps] ${rec.type} ${rec.toolName ?? ""}`);
+		}
+		if (typeof rec.type === "string" && rec.type.startsWith("substep")) {
+			console.log(String(rec));
+		}
 		if (rec.type === "message_update" && rec.assistantMessageEvent?.type === "text_delta") {
 			process.stdout.write(rec.assistantMessageEvent.delta);
 		}
@@ -52,9 +58,9 @@ child.stdin.write(JSON.stringify({
 	id: "p1",
 	type: "prompt",
 	message: [
-		"Research task. Use the substeps extension:",
+		"Research task. Use the substeps extension. Do exactly this:",
 		"1. Call substeps_plan with goal 'Top 10 news about FC Bayern' and one step:",
-		'   title: "News research", task: "Use the bash tool to run: curl -s \'https://news.google.com/rss/search?q=%22FC%20Bayern%22&hl=de&gl=DE&ceid=DE:de\' — parse the RSS items and list the top 10 most recent news items with title, source and publication date. If curl is unavailable use node with fetch. Report as a numbered list."',
+		'   title: "News research", task: "Find the top 10 most recent news items about FC Bayern (football). Use the pi_search or web_search tool to search the web. Report a numbered list with title, source and date, newest first."',
 		"2. Call substeps_step with step: 1.",
 		"3. Print the subagent's final report verbatim and stop. No other tools.",
 	].join("\n"),

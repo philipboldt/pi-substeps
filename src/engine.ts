@@ -11,7 +11,7 @@
 
 import type { ChildEvent, ChildFactory } from "./child.ts";
 import { buildPlanOverview, buildStepPrompt, sdkChildFactory } from "./child.ts";
-import { formatToolCall } from "./format.ts";
+import { describeChildEvent, formatToolCall } from "./format.ts";
 import { PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
 
 export interface StepActivity {
@@ -141,6 +141,10 @@ export class StepEngine {
 		this.#emit();
 
 		let child: import("./child.ts").ChildHandle | undefined;
+		// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr JSONL-ish lines).
+		const debugSink: ((line: string) => void) | undefined = process.env.PI_SUBSTEPS_DEBUG
+			? (line) => process.stderr.write(line + "\n")
+			: undefined;
 		let unsubscribe: (() => void) | undefined;
 		let aborted = false;
 
@@ -162,7 +166,16 @@ export class StepEngine {
 			});
 			this.#activeChild = child;
 
-			unsubscribe = child.subscribe((event) => this.#recordActivity(handle, event));
+			unsubscribe = child.subscribe((event) => {
+				this.#recordActivity(handle, event);
+				if (debugSink) {
+					try {
+						debugSink(`[substeps] ${describeChildEvent(event as never)}`);
+					} catch {
+						/* debug sink must never break the run */
+					}
+				}
+			});
 
 			const prompt = buildStepPrompt({
 				goal: storePlan.goal,

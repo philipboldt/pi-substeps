@@ -75,3 +75,27 @@ export function statusIcon(status: "pending" | "running" | "done" | "error" | "a
 			return "⊘";
 	}
 }
+/** Compact one-line description of a child session event (debug log / watchers). */
+export function describeChildEvent(event: { type: string; [key: string]: unknown }): string {
+	switch (event.type) {
+		case "message_update": {
+			const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
+			if (update?.type === "text_delta" && update.delta) return `text ${JSON.stringify(update.delta)}`;
+			return `message_update ${update?.type ?? "?"}`;
+		}
+		case "tool_execution_start": {
+			const args = JSON.stringify(event.args ?? event.input ?? {});
+			return `tool_start ${String(event.toolName ?? "?")} ${args.length > 300 ? args.slice(0, 300) + "…" : args}`;
+		}
+		case "tool_execution_end":
+			return `tool_end ${String(event.toolName ?? "?")} isError=${String(event.isError ?? false)}`;
+		case "agent_settled":
+			return "agent_settled";
+		case "agent_start":
+			return "agent_start";
+		case "auto_retry_start":
+			return `retry ${String(event.attempt)}/${String(event.maxAttempts)}`;
+		default:
+			return event.type;
+	}
+}

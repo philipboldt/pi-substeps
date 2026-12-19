@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDuration, formatToolCall, statusIcon, truncateText } from "../src/format.ts";
+import { describeChildEvent, formatDuration, formatToolCall, statusIcon, truncateText } from "../src/format.ts";
 
 describe("formatToolCall", () => {
 	it("formats bash", () => {
@@ -66,5 +66,22 @@ describe("statusIcon", () => {
 		expect(statusIcon("done")).toBe("✓");
 		expect(statusIcon("error")).toBe("✗");
 		expect(statusIcon("aborted")).toBe("⊘");
+	});
+});
+describe("describeChildEvent", () => {
+	it("describes text deltas", () => {
+		expect(describeChildEvent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } })).toContain("text");
+	});
+	it("describes tool starts with args", () => {
+		const line = describeChildEvent({ type: "tool_execution_start", toolName: "bash", args: { command: "ls" } });
+		expect(line).toContain("tool_start bash");
+		expect(line).toContain("ls");
+	});
+	it("describes tool ends and settles", () => {
+		expect(describeChildEvent({ type: "tool_execution_end", toolName: "bash", isError: false })).toContain("tool_end bash");
+		expect(describeChildEvent({ type: "agent_settled" })).toBe("agent_settled");
+	});
+	it("falls back to the event type", () => {
+		expect(describeChildEvent({ type: "turn_start" })).toBe("turn_start");
 	});
 });
