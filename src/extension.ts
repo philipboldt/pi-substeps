@@ -1,0 +1,277 @@
+/**
+ * pi-substeps: plan-driven sequential substeps for pi.
+ *
+ * Flow: the main pi session plans, stores the plan with substeps_plan,
+ * then runs one step at a time with substeps_step. Each step spawns a
+ * fresh subagent session (clean context) via the SDK. The parent reviews
+ * the result and launches the next step. A live overlay (/substeps watch)
+ * shows what the subagent is doing.
+ */
+
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { StepEngine, type StepResult } from "./engine.ts";
+import { formatDuration, statusIcon, truncateText } from "./format.ts";
+import { PlanStore } from "./plan.ts";
+import { createSubstepViewerComponent } from "./viewer.ts";
+
+const PLAN_ENTRY_TYPE = "substeps-plan";
+
+export default function substepsExtension(pi: ExtensionAPI): void {
+	const plan = new PlanStore();
+	const engine = new StepEngine({
+		plan,
+		onPlanChanged: (store) => {
+			try {
+				pi.appendEntry(PLAN_ENTRY_TYPE, store.toJSON());
+			} catch {
+				// Persistence is best-effort (e.g. no session manager in tests).
+			}
+		},
+	});
+
+	// Restore the plan from the session branch (newest entry wins).
+	pi.on("session_start", async (_event, ctx) => {
+		try {
+			const entries = ctx.sessionManager.getBranch();
+			for (let i = entries.length - 1; i >= 0; i--) {
+				const entry = entries[i];
+				if (entry.type === "custom" && entry.customType === PLAN_ENTRY_TYPE) {
+					const restored = PlanStore.restore(entry.data);
+					if (restored.getPlan()) {
+						// Merge the restored store into the live one: replace contents.
+						plan.setPlan(restored.getPlan()!.goal, restored.getPlan()!.steps.map((s) => ({ title: s.title, task: s.task })));
+						for (const step of restored.getPlan()!.steps) {
+							plan.markStatus(step.id, step.status);
+						}
+						break;
+					}
+				}
+			}
+			plan.recover();
+		} catch {
+			// Ignore restore failures; plan can be re-set.
+		}
+	});
+
+	// --- substeps_plan -----------------------------------------------------
+
+	const planTool = defineTool({
+		name: "substeps_plan",
+		label: "Substeps: set plan",
+		description:
+			"Store an ordered plan of steps for sequential subagents. Each step will later be executed by its own fresh subagent (clean context), one at a time. Call this once after planning; refine with new calls if needed (replaces the plan).",
+		parameters: Type.Object({
+			goal: Type.String({ description: "The overall goal all steps work toward" }),
+			steps: Type.Array(
+				Type.Object({
+					title: Type.String({ description: "Short step title" }),
+					task: Type.String({ description: "Full task description for the subagent executing this step" }),
+				}),
+				{ description: "Ordered steps, first runs first" },
+			),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const planObject = plan.setPlan(params.goal, params.steps);
+			pi.appendEntry(PLAN_ENTRY_TYPE, planObject);
+			const summary = planObject.steps.map((s, i) => `${i + 1}. [${s.id}] ${s.title}`).join("\n");
+			return {
+				content: [{ type: "text", text: `Plan set (${planObject.steps.length} steps).\n\n${summary}\n\nRun step 1 with substeps_step, review the result, then continue.` }],
+				details: { stepCount: planObject.steps.length },
+			};
+		},
+	});
+
+	// --- substeps_status ----------------------------------------------------
+
+	const statusTool = defineTool({
+		name: "substeps_status",
+		label: "Substeps: status",
+		description: "Show the current plan, step statuses, and the active/last run.",
+		parameters: Type.Object({}),
+		async execute(_toolCallId, _params, _signal, _onUpdate, _ctx) {
+			return { content: [{ type: "text", text: renderStatus() }], details: {} };
+		},
+	});
+
+	// --- substeps_step ------------------------------------------------------
+
+	const stepTool = defineTool({
+		name: "substeps_step",
+		label: "Substeps: run step",
+		description:
+			"Run one plan step with a fresh subagent (clean context). Only one step runs at a time. Returns the subagent's final report. Review it, then run the next step. Optional context is passed to the subagent (e.g. notes from earlier steps).",
+		parameters: Type.Object({
+			step: Type.Union([Type.Number(), Type.String()], { description: "Step id (s1, s2, ...) or number (1-based index)" }),
+			task: Type.Optional(Type.String({ description: "Override the step's task text" })),
+			context: Type.Optional(Type.String({ description: "Extra context for the subagent (decisions, review notes, file hints)" })),
+			watch: Type.Optional(Type.Boolean({ description: "Open the live watch overlay while running (default: true in TUI mode)" })),
+		}),
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			if (!plan.getPlan()) {
+				return errorResult("No plan set. Use substeps_plan first.");
+			}
+
+			const watch = params.watch !== false && ctx.mode === "tui";
+
+			// Open the live viewer overlay while the step runs (optional).
+			if (watch) openViewer(ctx);
+
+			const result = await engine.runStep(params.step, {
+				task: params.task,
+				context: params.context,
+				signal,
+				cwd: ctx.cwd,
+			});
+
+			return {
+				content: [{ type: "text", text: renderStepResult(result) }],
+				details: {
+					stepId: result.stepId,
+					status: result.status,
+					durationMs: result.durationMs,
+					activityCount: result.activities.length,
+				},
+			};
+		},
+		renderResult(result, _options, theme) {
+			const details = result.details as { stepId?: string; status?: string; durationMs?: number } | undefined;
+			if (!details?.stepId) return undefined as never;
+			const icon = details.status === "done" ? "✓" : details.status === "error" ? "✗" : "⊘";
+			const color = details.status === "error" ? "error" : details.status === "done" ? "success" : "warning";
+			const line = `${icon} step ${details.stepId} ${details.status} · ${formatDuration(details.durationMs ?? 0)}`;
+			return {
+				render(width: number): string[] {
+					return [theme.fg(color, line).slice(0, Math.max(0, width))];
+				},
+				invalidate(): void {},
+			} as never;
+		},
+	});
+
+	pi.registerTool(planTool as never);
+	pi.registerTool(statusTool as never);
+	pi.registerTool(stepTool as never);
+
+	// --- /substeps command ---------------------------------------------------
+
+	pi.registerCommand("substeps", {
+		description: "Substeps plan runner: status | watch | clear",
+		handler: async (args, ctx) => {
+			const [sub, ...rest] = args.trim().split(/\s+/);
+
+			if (sub === "watch") {
+				if (ctx.mode !== "tui") {
+					ctx.ui.notify("/substeps watch requires TUI mode", "error");
+					return;
+				}
+				const run = engine.active ?? engine.last;
+				if (!run) {
+					ctx.ui.notify("No run yet", "warning");
+					return;
+				}
+				openViewer(ctx);
+				return;
+			}
+
+			if (sub === "clear") {
+				plan.setPlan("—", [{ title: "—", task: "—" }]);
+				plan.markStatus("s1", "done");
+				pi.appendEntry(PLAN_ENTRY_TYPE, plan.toJSON());
+				ctx.ui.notify("Plan cleared (re-set with substeps_plan)", "info");
+				return;
+			}
+
+			ctx.ui.notify(renderStatus(), "info");
+		},
+	});
+
+	// --- ctrl+w shortcut: watch the running/last step ------------------------
+
+	try {
+		pi.registerShortcut("ctrl+w", {
+			description: "Substeps: watch the running or last step",
+			handler: async (ctx) => {
+				if (ctx.mode !== "tui") return;
+				const run = engine.active ?? engine.last;
+				if (!run) {
+					ctx.ui.notify("Substeps: no run yet", "warning");
+					return;
+				}
+				openViewer(ctx);
+			},
+		});
+	} catch {
+		// Shortcut may collide with a keybinding; the command still works.
+	}
+
+	// --- helpers ---------------------------------------------------------------
+
+	function renderStatus(): string {
+		const planObject = plan.getPlan();
+		if (!planObject) return "No plan set. Use substeps_plan to create one.";
+		const run = engine.active ?? engine.last;
+		const lines: string[] = [`Goal: ${planObject.goal}`, ""];
+		planObject.steps.forEach((step, i) => {
+			const marker = step.status === "running" ? "⏳" : statusIcon(step.status);
+			lines.push(`${marker} ${i + 1}. [${step.id}] ${step.title}${step.status === "running" ? "  (running)" : ""}`);
+		});
+		if (run) {
+			lines.push("");
+			lines.push(
+				`Last run: ${run.stepId} ${run.stepTitle} · ${run.status} · ${formatDuration((run.endedAt ?? Date.now()) - run.startedAt)}`,
+			);
+		}
+		lines.push("", "Run a step: substeps_step { step: 1 }. Watch: /substeps watch or ctrl+w.");
+		return lines.join("\n");
+	}
+
+	function renderStepResult(result: StepResult): string {
+		const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}`;
+		if (result.status === "error") {
+			return `${head}\n\nError:\n${result.error ?? "unknown"}`;
+		}
+		const text = result.text.trim() || "(no final report from subagent)";
+		return `${head}\n\nSubagent report:\n${truncateText(text, 8000, 120)}`;
+	}
+
+	function errorResult(message: string) {
+		return { content: [{ type: "text", text: `Error: ${message}` }], details: { error: message }, isError: true } as never;
+	}
+
+	/** Open the live overlay for the active (or last) run. Auto-closes when a step finishes. */
+	function openViewer(ctx: Pick<ExtensionContext, "ui">): void {
+		const autoCloseOnFinish = !!engine.active;
+		void ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+			const component = createSubstepViewerComponent({
+				getRun: () => engine.active ?? engine.last,
+				getGoal: () => plan.getPlan()?.goal ?? "",
+				theme: theme as never,
+				keybindings: keybindings as never,
+				requestRender: () => tui.requestRender(),
+				done: () => done(),
+			});
+
+			const unsubscribe = engine.onUpdate((handle) => {
+				component.invalidate();
+				tui.requestRender();
+				if (autoCloseOnFinish && handle.status !== "running" && !engine.active) {
+					unsubscribe();
+					done();
+				}
+			});
+
+			return {
+				render(width: number): string[] {
+					return component.render(width);
+				},
+				handleInput(data: string): void {
+					component.handleInput(data);
+				},
+				invalidate(): void {
+					component.invalidate();
+				},
+			};
+		});
+	}
+}

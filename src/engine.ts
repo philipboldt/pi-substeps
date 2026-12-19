@@ -1,0 +1,282 @@
+/**
+ * Step engine: runs plan steps one at a time through a ChildFactory.
+ *
+ * - Single-active guard: only one subagent may run at a time.
+ * - Every step gets a fresh child (clean context) via the factory.
+ * - Child session events are mapped to a compact activity log that both the
+ *   tool result and the live viewer render.
+ * - The engine is dependency-injected (plan store + child factory) so it is
+ *   fully testable without pi.
+ */
+
+import type { ChildEvent, ChildFactory } from "./child.ts";
+import { buildPlanOverview, buildStepPrompt, sdkChildFactory } from "./child.ts";
+import { formatToolCall } from "./format.ts";
+import { PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
+
+export interface StepActivity {
+	at: number;
+	kind: "text" | "tool_start" | "tool_end" | "tool_update" | "note";
+	label: string;
+}
+
+export type RunStatus = "running" | "done" | "error" | "aborted";
+
+export interface RunHandle {
+	stepId: string;
+	stepTitle: string;
+	task: string;
+	status: RunStatus;
+	activities: StepActivity[];
+	finalText?: string;
+	error?: string;
+	startedAt: number;
+	endedAt?: number;
+	/** Bumped on every change so renderers can cheaply detect updates. */
+	revision: number;
+}
+
+export interface StepResult {
+	stepId: string;
+	stepTitle: string;
+	status: Exclude<RunStatus, "running">;
+	text: string;
+	activities: StepActivity[];
+	durationMs: number;
+	error?: string;
+}
+
+export interface RunStepOptions {
+	/** Override the step task from the plan. */
+	task?: string;
+	/** Extra context for the child (review notes, decisions, file hints). */
+	context?: string;
+	/** External abort signal (e.g. the parent tool call's signal). */
+	signal?: AbortSignal;
+	/** Tool allowlist for the child. */
+	tools?: string[];
+	/** Working directory for the child. Defaults to the engine's cwd. */
+	cwd?: string;
+}
+
+export interface StepEngineDeps {
+	plan: PlanStore;
+	createChild?: ChildFactory;
+	model?: unknown;
+	thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	cwd?: string;
+	/** Called after plan mutations so the extension can persist entries. */
+	onPlanChanged?: (plan: PlanStore) => void;
+}
+
+export class StepEngine {
+	#deps: StepEngineDeps;
+	#createChild: ChildFactory;
+	#active: RunHandle | undefined;
+	#activeChild: import("./child.ts").ChildHandle | undefined;
+	#last: RunHandle | undefined;
+	#listeners = new Set<(handle: RunHandle) => void>();
+
+	constructor(deps: StepEngineDeps) {
+		this.#deps = deps;
+		this.#createChild = deps.createChild ?? sdkChildFactory;
+	}
+
+	get active(): RunHandle | undefined {
+		return this.#active;
+	}
+
+	get last(): RunHandle | undefined {
+		return this.#last;
+	}
+
+	get plan(): PlanStore {
+		return this.#deps.plan;
+	}
+
+	/** Subscribe to run handle changes (for the viewer). Returns unsubscribe. */
+	onUpdate(listener: (handle: RunHandle) => void): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
+	}
+
+	#emit(): void {
+		const handle = this.#active ?? this.#last;
+		if (!handle) return;
+		handle.revision += 1;
+		for (const listener of this.#listeners) listener(handle);
+	}
+
+	async runStep(ref: string | number, options: RunStepOptions = {}): Promise<StepResult> {
+		const plan = this.#deps.plan;
+		const storePlan = plan.getPlan();
+		if (!storePlan) throw new Error("No plan set. Use the substeps_plan tool first.");
+
+		if (this.#active) {
+			throw new Error(
+				`Step "${this.#active.stepId}" (${this.#active.stepTitle}) is still running. Only one subagent runs at a time — wait for it, or interrupt it.`,
+			);
+		}
+
+		const step = plan.step(ref);
+		if (!step) throw new Error(`Unknown step "${ref}". Use substeps_status to list steps.`);
+
+		const index = plan.stepIndex(step.id);
+		const task = options.task?.trim() || step.task;
+
+		const handle: RunHandle = {
+			stepId: step.id,
+			stepTitle: step.title,
+			task,
+			status: "running",
+			activities: [],
+			startedAt: Date.now(),
+			revision: 0,
+		};
+		this.#active = handle;
+		this.#last = handle;
+
+		plan.markRunning(step.id);
+		this.#deps.onPlanChanged?.(plan);
+		this.#emit();
+
+		let child: import("./child.ts").ChildHandle | undefined;
+		let unsubscribe: (() => void) | undefined;
+		let aborted = false;
+
+		const onAbort = (): void => {
+			aborted = true;
+			void this.#activeChild?.abort().catch(() => {});
+		};
+		if (options.signal) {
+			if (options.signal.aborted) onAbort();
+			else options.signal.addEventListener("abort", onAbort, { once: true });
+		}
+
+		try {
+			child = await this.#createChild({
+				cwd: options.cwd ?? this.#deps.cwd,
+				model: this.#deps.model,
+				thinkingLevel: this.#deps.thinkingLevel,
+				tools: options.tools,
+			});
+			this.#activeChild = child;
+
+			unsubscribe = child.subscribe((event) => this.#recordActivity(handle, event));
+
+			const prompt = buildStepPrompt({
+				goal: storePlan.goal,
+				stepTitle: step.title,
+				stepTask: task,
+				stepNumber: index + 1,
+				stepCount: storePlan.steps.length,
+				planOverview: buildPlanOverview(storePlan.steps),
+				parentContext: options.context,
+			});
+
+			this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);
+			await child.prompt(prompt);
+
+			const finalText = child.getLastAssistantText() ?? "";
+			handle.finalText = finalText;
+
+			const status: StepStatus = aborted ? "aborted" : "done";
+			handle.status = status;
+			plan.markStatus(step.id, status);
+			this.#deps.onPlanChanged?.(plan);
+
+			this.#addActivity(handle, "note", status === "aborted" ? "Aborted" : "Finished");
+			return this.#finish(handle);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (aborted) {
+				handle.status = "aborted";
+				handle.error = message;
+				plan.markStatus(step.id, "aborted");
+			} else {
+				handle.status = "error";
+				handle.error = message;
+				plan.markStatus(step.id, "error");
+				this.#addActivity(handle, "note", `Error: ${message}`);
+			}
+			this.#deps.onPlanChanged?.(plan);
+			return this.#finish(handle);
+		} finally {
+			unsubscribe?.();
+			options.signal?.removeEventListener("abort", onAbort);
+			child?.dispose();
+			this.#activeChild = undefined;
+			this.#active = undefined;
+			this.#emit();
+		}
+	}
+
+	/** Abort the currently running step (if any). */
+	async abortActive(): Promise<boolean> {
+		if (!this.#active) return false;
+		await this.#activeChild?.abort();
+		return true;
+	}
+
+	#finish(handle: RunHandle): StepResult {
+		handle.endedAt = Date.now();
+		this.#emit();
+		return {
+			stepId: handle.stepId,
+			stepTitle: handle.stepTitle,
+			status: handle.status === "running" ? "done" : handle.status,
+			text: handle.finalText ?? "",
+			activities: [...handle.activities],
+			durationMs: handle.endedAt - handle.startedAt,
+			...(handle.error ? { error: handle.error } : {}),
+		};
+	}
+
+	#addActivity(handle: RunHandle, kind: StepActivity["kind"], label: string): void {
+		handle.activities.push({ at: Date.now(), kind, label });
+		this.#emit();
+	}
+
+	#recordActivity(handle: RunHandle, event: ChildEvent): void {
+		switch (event.type) {
+			case "message_update": {
+				const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
+				if (update?.type === "text_delta" && update.delta) {
+					this.#appendText(handle, update.delta);
+				}
+				return;
+			}
+			case "tool_execution_start": {
+				const label = formatToolCall(String(event.toolName ?? "tool"), event.args ?? event.input);
+				this.#addActivity(handle, "tool_start", label);
+				return;
+			}
+			case "tool_execution_end": {
+				// Mark the most recent matching tool_start as ended by appending a compact marker.
+				const label = String(event.toolName ?? event.toolCallId ?? "tool");
+				this.#addActivity(handle, "tool_end", label);
+				return;
+			}
+			case "agent_settled":
+			case "auto_retry_start": {
+				if (event.type === "auto_retry_start") {
+					this.#addActivity(handle, "note", `Retry ${String(event.attempt)}/${String(event.maxAttempts)}: ${String(event.errorMessage)}`);
+				}
+				return;
+			}
+			default:
+				return;
+		}
+	}
+
+	/** Coalesce text deltas into the last text activity. */
+	#appendText(handle: RunHandle, delta: string): void {
+		const last = handle.activities[handle.activities.length - 1];
+		if (last && last.kind === "text") {
+			last.label += delta;
+			this.#emit();
+		} else {
+			this.#addActivity(handle, "text", delta);
+		}
+	}
+}

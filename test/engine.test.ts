@@ -1,0 +1,249 @@
+import { describe, expect, it } from "vitest";
+import { buildPlanOverview, buildStepPrompt, type ChildEvent, type ChildFactory, type ChildHandle } from "../src/child.ts";
+import { StepEngine } from "../src/engine.ts";
+import { PlanStore } from "../src/plan.ts";
+
+/** Fake child: records prompts, emits scripted events, returns canned text. */
+class FakeChild implements ChildHandle {
+	prompts: string[] = [];
+	aborted = 0;
+	disposed = 0;
+	text = "Fake final report.";
+	#listeners = new Set<(event: ChildEvent) => void>();
+	#gate: Promise<void>;
+	#release!: () => void;
+	failWith?: Error;
+	script: (emit: (event: ChildEvent) => void) => void = () => {};
+
+	constructor(options?: { autoRelease?: boolean }) {
+		this.#gate = new Promise((resolve) => {
+			this.#release = resolve;
+		});
+		if (options?.autoRelease !== false) queueMicrotask(() => this.#release());
+	}
+
+	prompt(text: string): Promise<void> {
+		this.prompts.push(text);
+		for (const emit of this.#listeners) this.#emitScripted(emit);
+		return this.#gate.then(() => {
+			if (this.failWith) throw this.failWith;
+		});
+	}
+
+	#emitScripted(emit: (event: ChildEvent) => void): void {
+		this.script((event) => emit(event));
+	}
+
+	async abort(): Promise<void> {
+		this.aborted += 1;
+		this.#release();
+	}
+
+	getLastAssistantText(): string | undefined {
+		return this.text;
+	}
+
+	subscribe(listener: (event: ChildEvent) => void): () => void {
+		this.#listeners.add(listener);
+		return () => this.#listeners.delete(listener);
+	}
+
+	dispose(): void {
+		this.disposed += 1;
+	}
+
+	/** Test helper: emit an event to current listeners. */
+	emit(event: ChildEvent): void {
+		for (const listener of this.#listeners) listener(event);
+	}
+
+	release(): void {
+		this.#release();
+	}
+}
+
+function makeEngine(opts?: { autoRelease?: boolean; script?: (emit: (e: ChildEvent) => void) => void }) {
+	const plan = new PlanStore();
+	plan.setPlan("Goal", [
+		{ title: "Step one", task: "Do the first thing" },
+		{ title: "Step two", task: "Do the second thing" },
+	]);
+	const children: FakeChild[] = [];
+	let lastChild: FakeChild | undefined;
+	const createChild: ChildFactory = async () => {
+		const child = new FakeChild({ autoRelease: opts?.autoRelease ?? true });
+		if (opts?.script) child.script = opts.script;
+		children.push(child);
+		lastChild = child;
+		return child;
+	};
+	const engine = new StepEngine({ plan, createChild });
+	return { engine, plan, children, lastChild: () => lastChild };
+}
+
+describe("StepEngine.runStep", () => {
+	it("runs a step, captures the report, marks the plan done", async () => {
+		const { engine, plan } = makeEngine();
+		const result = await engine.runStep(1);
+
+		expect(result.status).toBe("done");
+		expect(result.stepId).toBe("s1");
+		expect(result.text).toBe("Fake final report.");
+		expect(plan.step("s1")?.status).toBe("done");
+		expect(plan.step("s1")?.attempts).toBe(1);
+		expect(plan.step("s2")?.status).toBe("pending");
+		expect(engine.active).toBeUndefined();
+		expect(engine.last?.stepId).toBe("s1");
+	});
+
+	it("sends a structured step prompt", async () => {
+		const { engine, children } = makeEngine();
+		await engine.runStep(2, { context: "Use tabs, not spaces." });
+
+		const prompt = children[0].prompts[0];
+		expect(prompt).toContain("# Subagent step 2/2");
+		expect(prompt).toContain("Do the second thing");
+		expect(prompt).toContain("Context from the orchestrator");
+		expect(prompt).toContain("Use tabs, not spaces.");
+		expect(prompt).toContain("[pending] s1: Step one");
+		expect(prompt).toContain("[running] s2: Step two");
+	});
+
+	it("allows task override", async () => {
+		const { engine, children } = makeEngine();
+		await engine.runStep("s1", { task: "Custom task text" });
+		expect(children[0].prompts[0]).toContain("Custom task text");
+		expect(children[0].prompts[0]).not.toContain("Do the first thing");
+	});
+
+	it("records tool and text activities", async () => {
+		const { engine } = makeEngine({
+			script: (emit) => {
+				emit({ type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } });
+				emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Hello " } });
+				emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "world" } });
+				emit({ type: "tool_execution_end", toolName: "bash" });
+			},
+		});
+		const result = await engine.runStep(1);
+
+		const kinds = result.activities.map((a) => a.kind);
+		expect(kinds).toContain("tool_start");
+		expect(kinds).toContain("text");
+		const textActivity = result.activities.find((a) => a.kind === "text");
+		expect(textActivity?.label).toBe("Hello world");
+		expect(result.activities.some((a) => a.label === "$ npm test")).toBe(true);
+	});
+
+	it("enforces a single active step", async () => {
+		const { engine, lastChild } = makeEngine({ autoRelease: false });
+		const first = engine.runStep(1);
+		// Let the child get created and prompted.
+		await vi_waitFor(() => lastChild() !== undefined);
+
+		const second = engine.runStep(2);
+		await expect(second).rejects.toThrow(/still running/);
+
+		lastChild()!.release();
+		expect((await first).status).toBe("done");
+	});
+
+	it("marks error status when the child fails", async () => {
+		const { engine, plan, children } = makeEngine({ autoRelease: false });
+		const run = engine.runStep(1);
+		await vi_waitFor(() => children.length === 1);
+		children[0].failWith = new Error("model exploded");
+		children[0].release();
+
+		const result = await run;
+		expect(result.status).toBe("error");
+		expect(result.error).toContain("model exploded");
+		expect(plan.step("s1")?.status).toBe("error");
+	});
+
+	it("aborts via external signal", async () => {
+		const { engine, plan, children } = makeEngine({ autoRelease: false });
+		const controller = new AbortController();
+		const run = engine.runStep(1, { signal: controller.signal });
+		await vi_waitFor(() => children.length === 1);
+
+		controller.abort();
+		await vi_waitFor(() => children[0].aborted > 0);
+		children[0].release();
+
+		const result = await run;
+		expect(result.status).toBe("aborted");
+		expect(plan.step("s1")?.status).toBe("aborted");
+	});
+
+	it("disposes the child even on error", async () => {
+		const { engine, children } = makeEngine({ autoRelease: false });
+		const run = engine.runStep(1);
+		await vi_waitFor(() => children.length === 1);
+		children[0].failWith = new Error("boom");
+		children[0].release();
+		await run;
+		expect(children[0].disposed).toBe(1);
+	});
+
+	it("throws helpful errors without a plan or unknown step", async () => {
+		const plan = new PlanStore();
+		const engine = new StepEngine({ plan, createChild: async () => new FakeChild() });
+		await expect(engine.runStep(1)).rejects.toThrow(/No plan set/);
+
+		plan.setPlan("g", [{ title: "t", task: "k" }]);
+		await expect(engine.runStep("s9")).rejects.toThrow(/Unknown step/);
+	});
+
+	it("notifies listeners during a run", async () => {
+		const { engine } = makeEngine();
+		const seen: string[] = [];
+		engine.onUpdate((handle) => seen.push(`${handle.status}:${handle.activities.length}`));
+		await engine.runStep(1);
+		expect(seen.some((s) => s.startsWith("running:"))).toBe(true);
+		expect(seen.some((s) => s.startsWith("done:"))).toBe(true);
+	});
+
+	it("notPlanChanged fires on plan mutations", async () => {
+		const plan = new PlanStore();
+		plan.setPlan("g", [{ title: "t", task: "k" }]);
+		const changes: number[] = [];
+		const engine = new StepEngine({
+			plan,
+			createChild: async () => new FakeChild(),
+			onPlanChanged: () => changes.push(Date.now()),
+		});
+		await engine.runStep(1);
+		expect(changes.length).toBe(2); // markRunning + markStatus
+	});
+});
+
+describe("buildStepPrompt / buildPlanOverview", () => {
+	it("builds overview lines", () => {
+		const overview = buildPlanOverview([
+			{ id: "s1", title: "A", status: "done" },
+			{ id: "s2", title: "B", status: "running" },
+		]);
+		expect(overview).toBe("- [done] s1: A\n- [running] s2: B");
+	});
+
+	it("omits context section when empty", () => {
+		const prompt = buildStepPrompt({
+			goal: "g",
+			stepTitle: "t",
+			stepTask: "k",
+			stepNumber: 1,
+			stepCount: 1,
+			planOverview: "- [running] s1: t",
+		});
+		expect(prompt).not.toContain("Context from the orchestrator");
+	});
+});
+
+async function vi_waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+	const start = Date.now();
+	while (!predicate()) {
+		if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out");
+		await new Promise((resolve) => setTimeout(resolve, 1));
+	}
+}

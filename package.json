@@ -1,0 +1,27 @@
+{
+	"name": "pi-substeps",
+	"version": "0.1.0",
+	"description": "Plan-driven sequential substeps for pi: one subagent per step, fresh context each time, live watch viewer",
+	"license": "MIT",
+	"type": "module",
+	"keywords": ["pi-package", "pi-extension", "subagent", "orchestration"],
+	"pi": {
+		"extensions": ["./src/extension.ts"]
+	},
+	"scripts": {
+		"test": "vitest run",
+		"typecheck": "tsc --noEmit"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-agent-core": "*",
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*",
+		"typebox": "*"
+	},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"typescript": "^5.7.0",
+		"vitest": "^3.0.0"
+	}
+}
