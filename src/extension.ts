@@ -115,7 +115,12 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 			const watch = params.watch !== false && ctx.mode === "tui";
 
 			// Open the live viewer overlay while the step runs (optional).
-			if (watch) openViewer(ctx);
+			if (watch) {
+				ctx.ui.notify("Substep running — live watch overlay open (↑/↓ scroll, Esc/q close)", "info");
+				openViewer(ctx);
+			} else {
+				ctx.ui.notify("Substep running (no TUI watch)", "info");
+			}
 
 			const result = await engine.runStep(params.step, {
 				task: params.task,
@@ -242,7 +247,8 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 	/** Open the live overlay for the active (or last) run. Auto-closes when a step finishes. */
 	function openViewer(ctx: Pick<ExtensionContext, "ui">): void {
 		const autoCloseOnFinish = !!engine.active;
-		void ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+		void ctx.ui
+			.custom<void>((tui, theme, keybindings, done) => {
 			const component = createSubstepViewerComponent({
 				getRun: () => engine.active ?? engine.last,
 				getGoal: () => plan.getPlan()?.goal ?? "",
@@ -261,17 +267,20 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 				}
 			});
 
-			return {
-				render(width: number): string[] {
-					return component.render(width);
-				},
-				handleInput(data: string): void {
-					component.handleInput(data);
-				},
-				invalidate(): void {
-					component.invalidate();
-				},
-			};
-		});
+				return {
+					render(width: number): string[] {
+						return component.render(width);
+					},
+					handleInput(data: string): void {
+						component.handleInput(data);
+					},
+					invalidate(): void {
+						component.invalidate();
+					},
+				};
+			})
+			.catch((err) => {
+				ctx.ui.notify(`Substeps watch overlay failed to open: ${String(err)}`, "error");
+			});
 	}
 }
