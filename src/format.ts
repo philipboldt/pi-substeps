@@ -119,8 +119,8 @@ export function describeChildEvent(event: { type: string; [key: string]: unknown
 	}
 }
 
-/** Best-effort short text preview of a tool result (for watch logs). */
-function resultPreview(result: unknown): string | undefined {
+/** Best-effort short text preview of a tool result (for watch logs and the live viewer). */
+export function resultPreview(result: unknown): string | undefined {
 	if (!result || typeof result !== "object") return undefined;
 	const content = (result as { content?: unknown }).content;
 	if (!Array.isArray(content)) return undefined;

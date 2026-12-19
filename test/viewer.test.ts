@@ -82,6 +82,21 @@ describe("SubstepViewer", () => {
 		expect(joined).toContain("changed a.ts");
 	});
 
+	it("renders thinking, tool args, and tool result previews", () => {
+		const run = makeRun({
+			activities: [
+				{ at: 0, kind: "thinking", label: "hmm let me search" },
+				{ at: 0, kind: "toolargs", label: '{"query": "bayern"}' },
+				{ at: 0, kind: "tool_end", label: "✓ pi_search: Ten blue-and-red headlines" },
+			],
+		});
+		const { viewer } = makeViewer(run, 15);
+		const joined = viewer.renderLines(80).join("\n");
+		expect(joined).toContain("hmm let me search");
+		expect(joined).toContain('{"query": "bayern"}');
+		expect(joined).toContain("Ten blue-and-red headlines");
+	});
+
 	it("handles the no-run case", () => {
 		const { viewer } = makeViewer(undefined);
 		const joined = viewer.renderLines(60).join("\n");

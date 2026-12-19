@@ -110,6 +110,52 @@ describe("substeps extension wiring", () => {
 		expect(stepResult.content[0].text).toContain("No plan set");
 	});
 
+	it("step tool renderResult streams live activity lines", async () => {
+		const { pi, tools } = mockPi();
+		substepsExtension(pi);
+		const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+
+		const render = tools.get("substeps_step")!.definition.renderResult;
+		const running = render(
+			{
+				content: [{ type: "text", text: "⏳ step s1 Only · running · 3s" }],
+				details: {
+					stepId: "s1",
+					stepTitle: "Only",
+					status: "running",
+					durationMs: 3000,
+					activities: [
+						{ kind: "note", label: "Prompt sent (500 chars)" },
+						{ kind: "thinking", label: "hmm let me search" },
+						{ kind: "tool_start", label: "$ npm test" },
+						{ kind: "tool_end", label: "✓ bash: all green" },
+						{ kind: "text", label: "writing the report now" },
+					],
+				},
+			} as never,
+			{},
+			theme,
+		);
+		const lines = running.render(120);
+		expect(lines[0]).toContain("substep s1");
+		expect(lines[0]).toContain("running");
+		expect(lines[1]).toContain("Prompt sent");
+		expect(lines.some((l: string) => l.includes("⚙ $ npm test"))).toBe(true);
+		expect(lines.some((l: string) => l.includes("↳ ✓ bash: all green"))).toBe(true);
+
+		// Finished: final status icon.
+		const done = render(
+			{
+				content: [{ type: "text", text: "Step s1 — done" }],
+				details: { stepId: "s1", stepTitle: "Only", status: "done", durationMs: 9000, activities: [{ kind: "text", label: "report" }] },
+			} as never,
+			{},
+			theme,
+		);
+		expect(done.render(120)[0]).toContain("✓");
+		expect(done.render(120)[0]).toContain("done");
+	});
+
 	it("status tool reports no plan before one is set", async () => {
 		const { pi, tools } = mockPi();
 		substepsExtension(pi);

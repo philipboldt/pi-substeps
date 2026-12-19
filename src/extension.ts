@@ -21,6 +21,34 @@ import { PlanStore } from "./plan.ts";
 import { createSubstepViewerComponent } from "./viewer.ts";
 
 const PLAN_ENTRY_TYPE = "substeps-plan";
+/** Activity lines shown in the live tool-call rendering while a step runs. */
+const LIVE_ACTIVITY_LIMIT = 10;
+
+/** One-line status for the tool's live content while a step runs. */
+function liveStatusLine(handle: { stepId: string; stepTitle: string; status: string; startedAt: number; endedAt?: number }): string {
+	const icon = handle.status === "running" ? "⏳" : handle.status === "done" ? "✓" : handle.status === "error" ? "✗" : "⊘";
+	return `${icon} step ${handle.stepId} ${handle.stepTitle} · ${handle.status} · ${formatDuration((handle.endedAt ?? Date.now()) - handle.startedAt)}`;
+}
+
+/** Compact marker per activity kind (mirrors the watch window's glyphs). */
+function activityMark(kind: string): string {
+	switch (kind) {
+		case "tool_start": return "⚙";
+		case "tool_end": return "↳";
+		case "text": return "❯";
+		case "thinking": return "┊";
+		case "toolargs": return "…";
+		default: return "·";
+	}
+}
+
+/** Single-line preview of an activity label: head for short, tail for streams. */
+function activityPreview(kind: string, label: string): string {
+	const flat = label.replace(/\s+/g, " ").trim();
+	if (flat.length <= 160) return flat;
+	// Streaming text/thinking grows forward: the tail is the live part.
+	return kind === "text" || kind === "thinking" ? `…${flat.slice(-157)}` : `${flat.slice(0, 157)}…`;
+}
 
 export default function substepsExtension(pi: ExtensionAPI): void {
 	const plan = new PlanStore();
@@ -141,13 +169,33 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify("Substep running (no live watch)", "info");
 			}
 
-			const result = await engine.runStep(params.step, {
-				task: params.task,
-				context: params.context,
-				signal,
-				cwd: ctx.cwd,
-				eventSink,
+			// Live stream under the prompt: mirror engine updates into the tool
+			// call's own inline rendering (same mechanism as pi's subagent example).
+			const unsubLive = engine.onUpdate((handle) => {
+				onUpdate?.({
+					content: [{ type: "text", text: liveStatusLine(handle) }],
+					details: {
+						stepId: handle.stepId,
+						stepTitle: handle.stepTitle,
+						status: handle.status,
+						durationMs: (handle.endedAt ?? Date.now()) - handle.startedAt,
+						activities: handle.activities.slice(-LIVE_ACTIVITY_LIMIT * 2).map(({ kind, label }) => ({ kind, label })),
+					},
+				});
 			});
+
+			let result: StepResult;
+			try {
+				result = await engine.runStep(params.step, {
+					task: params.task,
+					context: params.context,
+					signal,
+					cwd: ctx.cwd,
+					eventSink,
+				});
+			} finally {
+				unsubLive();
+			}
 
 			return {
 				content: [{ type: "text", text: renderStepResult(result) }],
@@ -159,15 +207,38 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 				},
 			};
 		},
-		renderResult(result, _options, theme) {
-			const details = result.details as { stepId?: string; status?: string; durationMs?: number } | undefined;
+		renderResult(result, options, theme) {
+			const details = result.details as {
+				stepId?: string;
+				stepTitle?: string;
+				status?: string;
+				durationMs?: number;
+				activities?: Array<{ kind: string; label: string }>;
+			} | undefined;
 			if (!details?.stepId) return undefined as never;
-			const icon = details.status === "done" ? "✓" : details.status === "error" ? "✗" : "⊘";
-			const color = details.status === "error" ? "error" : details.status === "done" ? "success" : "warning";
-			const line = `${icon} step ${details.stepId} ${details.status} · ${formatDuration(details.durationMs ?? 0)}`;
+
+			const expanded = (options as { expanded?: boolean } | undefined)?.expanded === true;
+			const status = details.status ?? "running";
+			const running = status === "running";
+			const icon = running ? "⏳" : status === "done" ? "✓" : status === "error" ? "✗" : "⊘";
+			const color = running ? "warning" : status === "error" ? "error" : "success";
+
+			const activities = details.activities ?? [];
+			const shown = expanded ? activities : activities.slice(-LIVE_ACTIVITY_LIMIT);
+			const header =
+				`${icon} substep ${details.stepId}` +
+				(details.stepTitle ? ` · ${details.stepTitle}` : "") +
+				` · ${status} · ${formatDuration(details.durationMs ?? 0)}` +
+				(!expanded && activities.length > shown.length ? ` · ${theme.fg("muted", `last ${shown.length} of ${activities.length} items`)} ` : "") +
+				(expanded ? "" : theme.fg("muted", "(Ctrl+O to expand)"));
+
+			const lines: string[] = [theme.fg(color, header)];
+			for (const activity of shown) {
+				lines.push(theme.fg("dim", `${activityMark(activity.kind)} ${activityPreview(activity.kind, activity.label)}`));
+			}
 			return {
 				render(width: number): string[] {
-					return [theme.fg(color, line).slice(0, Math.max(0, width))];
+					return lines.map((line) => line.slice(0, Math.max(0, width)));
 				},
 				invalidate(): void {},
 			} as never;

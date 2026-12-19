@@ -135,6 +135,33 @@ describe("StepEngine.runStep", () => {
 		expect(result.activities.some((a) => a.label === "$ npm test")).toBe(true);
 	});
 
+	it("records thinking, streamed tool args, and tool result previews", async () => {
+		const { engine } = makeEngine({
+			script: (emit) => {
+				emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "hmm " } });
+				emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "let me search" } });
+				emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", delta: '{"query":' } });
+				emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", delta: ' "bayern"}' } });
+				emit({ type: "tool_execution_start", toolName: "pi_search", args: { query: "bayern" } });
+				emit({
+					type: "tool_execution_end",
+					toolName: "pi_search",
+					isError: false,
+					result: { content: [{ type: "text", text: "Ten blue-and-red headlines" }] },
+				});
+			},
+		});
+		const result = await engine.runStep(1);
+
+		const thinking = result.activities.filter((a) => a.kind === "thinking");
+		expect(thinking.map((a) => a.label).join("")).toBe("hmm let me search");
+		const args = result.activities.filter((a) => a.kind === "toolargs");
+		expect(args.map((a) => a.label).join("")).toBe('{"query": "bayern"}');
+		const end = result.activities.find((a) => a.kind === "tool_end");
+		expect(end?.label).toContain("pi_search");
+		expect(end?.label).toContain("Ten blue-and-red headlines");
+	});
+
 	it("mirrors child events into an eventSink", async () => {
 		const { engine } = makeEngine({
 			script: (emit) => {

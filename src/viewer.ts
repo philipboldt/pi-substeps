@@ -78,11 +78,19 @@ export class SubstepViewer {
 					case "tool_start":
 						lines.push(theme.fg("accent", "›") + ` ${raw}`);
 						break;
-					case "tool_end":
-						// Compact marker only when it carries more than the id (skip noise).
-						if (!raw.startsWith("tool")) lines.push(theme.fg("dim", "  ↩"));
+					case "tool_end": {
+						// Plain name only → compact marker; otherwise a result preview to show.
+						if (raw.startsWith("tool")) lines.push(theme.fg("dim", "  ↩"));
+						else lines.push(theme.fg(raw.startsWith("✗") ? "error" : "dim", `  ↳ ${truncateToWidth(raw, Math.max(10, maxChars - 2))}`));
 						break;
+					}
 					case "note":
+						lines.push(theme.fg("dim", `  ${raw}`));
+						break;
+					case "thinking":
+						lines.push(theme.fg("dim", `  ${raw}`));
+						break;
+					case "toolargs":
 						lines.push(theme.fg("dim", `  ${raw}`));
 						break;
 					case "text":

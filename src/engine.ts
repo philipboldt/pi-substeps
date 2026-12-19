@@ -11,14 +11,17 @@
 
 import type { ChildEvent, ChildFactory } from "./child.ts";
 import { buildPlanOverview, buildStepPrompt, sdkChildFactory } from "./child.ts";
-import { describeChildEvent, formatToolCall } from "./format.ts";
+import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
 import { PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
 
 export interface StepActivity {
 	at: number;
-	kind: "text" | "tool_start" | "tool_end" | "tool_update" | "note";
+	kind: "text" | "thinking" | "tool_start" | "toolargs" | "tool_end" | "tool_update" | "note";
 	label: string;
 }
+
+/** Cap for streamed tool-argument deltas (the watch window uses the same). */
+const TOOL_ARGS_MAX = 600;
 
 export type RunStatus = "running" | "done" | "error" | "aborted";
 
@@ -271,8 +274,18 @@ export class StepEngine {
 		switch (event.type) {
 			case "message_update": {
 				const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
-				if (update?.type === "text_delta" && update.delta) {
-					this.#appendText(handle, update.delta);
+				if (update?.delta) {
+					switch (update.type) {
+						case "text_delta":
+							this.#appendStreaming(handle, "text", update.delta);
+							return;
+						case "thinking_delta":
+							this.#appendStreaming(handle, "thinking", update.delta);
+							return;
+						case "toolcall_delta":
+							this.#appendStreaming(handle, "toolargs", update.delta, TOOL_ARGS_MAX);
+							return;
+					}
 				}
 				return;
 			}
@@ -282,9 +295,14 @@ export class StepEngine {
 				return;
 			}
 			case "tool_execution_end": {
-				// Mark the most recent matching tool_start as ended by appending a compact marker.
-				const label = String(event.toolName ?? event.toolCallId ?? "tool");
-				this.#addActivity(handle, "tool_end", label);
+				// Mark the most recent matching tool_start as ended; include a short result preview.
+				const name = String(event.toolName ?? event.toolCallId ?? "tool");
+				const preview = resultPreview(event.result);
+				this.#addActivity(
+					handle,
+					"tool_end",
+					preview ? `${event.isError === true ? "✗" : "✓"} ${name}: ${preview}` : name,
+				);
 				return;
 			}
 			case "agent_settled":
@@ -299,14 +317,16 @@ export class StepEngine {
 		}
 	}
 
-	/** Coalesce text deltas into the last text activity. */
-	#appendText(handle: RunHandle, delta: string): void {
+	/** Coalesce streaming deltas into the last activity of the same kind (optional char cap). */
+	#appendStreaming(handle: RunHandle, kind: "text" | "thinking" | "toolargs", delta: string, cap?: number): void {
 		const last = handle.activities[handle.activities.length - 1];
-		if (last && last.kind === "text") {
-			last.label += delta;
+		if (last && last.kind === kind) {
+			if (cap === undefined || last.label.length + delta.length <= cap || last.label.length < cap) {
+				last.label = cap === undefined ? last.label + delta : (last.label + delta).slice(0, cap);
+			}
 			this.#emit();
 		} else {
-			this.#addActivity(handle, "text", delta);
+			this.#addActivity(handle, kind, cap === undefined ? delta : delta.slice(0, cap));
 		}
 	}
 }

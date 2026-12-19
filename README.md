@@ -57,7 +57,7 @@ subagent cannot spawn subagents.
 
 ```bash
 npm install
-npm test          # vitest, 49 tests
+npm test          # vitest, 64 tests
 npm run typecheck # tsc --noEmit
 ```
 
