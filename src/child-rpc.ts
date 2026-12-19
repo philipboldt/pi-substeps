@@ -117,6 +117,13 @@ export interface ReconcileOrphansOptions {
 	kill?: (pid: number) => void | Promise<void>;
 	/** Max pid records scanned (bounded); default 200. */
 	limit?: number;
+	/**
+	 * Our own pid; a record pointing at it is skipped. Critical: a managed
+	 * child ALSO loads this extension, and its boot sweep would otherwise find
+	 * the pid record its parent wrote milliseconds earlier (startedAt < the
+	 * child's session start) and taskkill its own tree. Default process.pid.
+	 */
+	selfPid?: number;
 }
 
 /**
@@ -155,6 +162,10 @@ export async function reconcileOrphans(runsDir: string, opts: ReconcileOrphansOp
 			continue; // unparsable record: leave it alone
 		}
 		if (pid == null) continue;
+		// Our own record: never reconcile ourselves away (a managed child runs
+		// this sweep too and would find the record its parent just wrote).
+		const selfPid = opts.selfPid ?? process.pid;
+		if (pid === selfPid) continue;
 		// Records created at/after the session start belong to this session: keep.
 		if (startedAt == null || startedAt >= now) continue;
 		let alive = false;

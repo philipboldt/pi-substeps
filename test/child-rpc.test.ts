@@ -480,6 +480,30 @@ describe("reconcileOrphans", () => {
 		expect(existsSync(join(runsDir, "child-2.pid"))).toBe(true);
 	});
 
+	it("never reconciles our own pid record away (self-exclusion)", async () => {
+		// A managed child loads this extension too; its boot sweep must not
+		// taskkill its own tree via the pid record its parent wrote.
+		const runsDir = makeRunsDir();
+		writeFileSync(join(runsDir, "child-4242.pid"), JSON.stringify({ pid: 4242, startedAt: 10 }));
+		writeFileSync(join(runsDir, "child-7.pid"), JSON.stringify({ pid: 7, startedAt: 10 }));
+		const killed: number[] = [];
+
+		const result = await reconcileOrphans(runsDir, {
+			now: 60_000,
+			selfPid: 4242,
+			aliveProbe: () => true,
+			kill: (pid) => {
+				killed.push(pid);
+			},
+		});
+
+		expect(result).toEqual([7]);
+		expect(killed).toEqual([7]);
+		// Our own record stays on disk; the foreign orphan's record is removed.
+		expect(existsSync(join(runsDir, "child-4242.pid"))).toBe(true);
+		expect(existsSync(join(runsDir, "child-7.pid"))).toBe(false);
+	});
+
 	it("is bounded by the record limit", async () => {
 		const runsDir = makeRunsDir();
 		writeFileSync(join(runsDir, "child-1.pid"), JSON.stringify({ pid: 1, startedAt: 10 }));
