@@ -32,10 +32,13 @@ function buildPrompt() {
 	}
 	if (cmd === "run") {
 		const n = Number(arg1);
+		const plan = JSON.parse(readFileSync(new URL("./orchestration-plan.json", import.meta.url), "utf8"));
 		const context = arg2 ? readFileSync(arg2, "utf8") : undefined;
 		const parts = [
 			`Use the substeps extension. Do exactly this:`,
-			`1. Call substeps_step with step: ${n} and watch: false.`,
+			`1. Call substeps_plan with goal: ${JSON.stringify(plan.goal)} and these ${plan.steps.length} steps (in this order, titles and tasks verbatim):`,
+			...plan.steps.map((s, i) => `${i + 1}. title: "${s.title}"\n   task: ${s.task}`),
+			`2. Call substeps_step with step: ${n} and watch: false.`,
 		];
 		if (context) {
 			parts.push(
@@ -46,7 +49,7 @@ function buildPrompt() {
 			);
 		}
 		parts.push(
-			"2. The tool returns the subagent's report. Reply with the report verbatim (trimmed) and stop. No other tools.",
+			`3. The tool returns the subagent's report. Reply with the report verbatim (trimmed) and stop. No other tools.`,
 		);
 		return parts.join("\n");
 	}
