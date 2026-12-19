@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeChildEvent, formatDuration, formatToolCall, statusIcon, truncateText } from "../src/format.ts";
+import { describeChildEvent, formatDuration, formatToolCall, renderSubstepWidgetLines, statusIcon, truncateText } from "../src/format.ts";
 
 describe("formatToolCall", () => {
 	it("formats bash", () => {
@@ -103,5 +103,36 @@ describe("describeChildEvent deltas", () => {
 		});
 		expect(line).toContain("tool_end pi_search");
 		expect(line).toContain("found 10 results");
+	});
+});
+
+describe("renderSubstepWidgetLines", () => {
+	const theme = { fg: (_c: string, t: string) => t };
+	const base = {
+		stepId: "s1",
+		stepTitle: "News research",
+		status: "running" as const,
+		activities: [
+			{ kind: "tool_start" as const, label: "$ curl …" },
+			{ kind: "text" as const, label: "x".repeat(200) },
+			{ kind: "note" as const, label: "Prompt sent" },
+		],
+		startedAt: Date.now() - 5000,
+	};
+	it("renders a header with step, title and elapsed", () => {
+		const lines = renderSubstepWidgetLines(base, theme, 100);
+		expect(lines[0]).toContain("substep s1");
+		expect(lines[0]).toContain("News research");
+		expect(lines[0]).toMatch(/▶/);
+	});
+	it("shows at most the last 4 activities and truncates long text", () => {
+		const lines = renderSubstepWidgetLines(base, theme, 100);
+		expect(lines).toHaveLength(4);
+		expect(lines[2]).toContain("…");
+		expect(lines[2].length).toBeLessThanOrEqual(100);
+	});
+	it("done status switches the icon", () => {
+		const lines = renderSubstepWidgetLines({ ...base, status: "done", endedAt: base.startedAt + 1000 }, theme, 100);
+		expect(lines[0]).toMatch(/✓/);
 	});
 });

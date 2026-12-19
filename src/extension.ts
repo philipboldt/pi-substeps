@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { StepEngine, type StepResult } from "./engine.ts";
-import { formatDuration, statusIcon, truncateText } from "./format.ts";
+import { formatDuration, renderSubstepWidgetLines, statusIcon, truncateText } from "./format.ts";
 import { PlanStore } from "./plan.ts";
 import { createSubstepViewerComponent } from "./viewer.ts";
 
@@ -130,6 +130,7 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 				ctx.mode === "tui" ? "overlay" : "none";
 
 			// Live visibility while the step runs.
+			if (ctx.mode === "tui" && mode !== "none") startLiveWidget(ctx);
 			let eventSink: ((line: string) => void) | undefined;
 			if (mode === "window") {
 				eventSink = openWatcherWindow(ctx);
@@ -261,6 +262,32 @@ export default function substepsExtension(pi: ExtensionAPI): void {
 
 	function errorResult(message: string) {
 		return { content: [{ type: "text", text: `Error: ${message}` }], details: { error: message }, isError: true } as never;
+	}
+
+	/** Live activity widget under the prompt while a step runs. */
+	function startLiveWidget(ctx: Pick<ExtensionContext, "ui" | "mode">): void {
+		if (ctx.mode !== "tui") return;
+		ctx.ui.setWidget(
+			"substeps",
+			(tui: { requestRender(): void }, theme: { fg(color: string, text: string): string }) => {
+				const renderLines = (width: number): string[] => {
+					const handle = engine.active ?? engine.last;
+					if (!handle) return [];
+					return renderSubstepWidgetLines(handle, theme, width);
+				};
+				const unsubscribe = engine.onEvent(() => tui.requestRender());
+				return {
+					render(width: number): string[] {
+						return renderLines(width);
+					},
+					invalidate(): void {},
+					dispose(): void {
+						unsubscribe();
+					},
+				} as never;
+			},
+			{ placement: "belowEditor" },
+		);
 	}
 
 	/**

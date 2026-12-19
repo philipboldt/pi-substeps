@@ -78,6 +78,7 @@ export class StepEngine {
 	#activeChild: import("./child.ts").ChildHandle | undefined;
 	#last: RunHandle | undefined;
 	#listeners = new Set<(handle: RunHandle) => void>();
+	#eventListeners = new Set<(handle: RunHandle, event: ChildEvent) => void>();
 
 	constructor(deps: StepEngineDeps) {
 		this.#deps = deps;
@@ -100,6 +101,12 @@ export class StepEngine {
 	onUpdate(listener: (handle: RunHandle) => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	/** Subscribe to every child event (for live widgets). Returns unsubscribe. */
+	onEvent(listener: (handle: RunHandle, event: ChildEvent) => void): () => void {
+		this.#eventListeners.add(listener);
+		return () => this.#eventListeners.delete(listener);
 	}
 
 	#emit(): void {
@@ -253,6 +260,14 @@ export class StepEngine {
 	}
 
 	#recordActivity(handle: RunHandle, event: ChildEvent): void {
+		handle.revision += 1;
+		for (const listener of this.#eventListeners) {
+			try {
+				listener(handle, event);
+			} catch {
+				/* listeners must never break the run */
+			}
+		}
 		switch (event.type) {
 			case "message_update": {
 				const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;

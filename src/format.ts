@@ -132,3 +132,33 @@ function resultPreview(result: unknown): string | undefined {
 	}
 	return undefined;
 }
+
+/** Renderable shape for the live widget (subset of RunHandle). */
+export interface WidgetRun {
+	stepId: string;
+	stepTitle: string;
+	status: "running" | "done" | "error" | "aborted";
+	activities: Array<{ kind: string; label: string }>;
+	startedAt: number;
+	endedAt?: number;
+}
+
+/** Render the live substeps widget: header line + last few activities. */
+export function renderSubstepWidgetLines(
+	run: WidgetRun,
+	theme: { fg(color: string, text: string): string },
+	width: number,
+): string[] {
+	const elapsed = formatDuration((run.endedAt ?? Date.now()) - run.startedAt);
+	const icon = run.status === "running" ? "▶" : run.status === "done" ? "✓" : run.status === "error" ? "✗" : "⊘";
+	const color = run.status === "running" ? "warning" : run.status === "error" ? "error" : "success";
+	const lines = [
+		`${theme.fg(color, icon)} ${theme.fg("accent", `substep ${run.stepId}`)} · ${run.stepTitle} · ${elapsed}`,
+	];
+	for (const act of run.activities.slice(-4)) {
+		const raw = act.kind === "text" && act.label.length > 120 ? "…" + act.label.slice(-120) : act.label;
+		const mark = act.kind === "tool_start" ? "⚙" : act.kind === "tool_end" ? "✓" : act.kind === "text" ? "❯" : "·";
+		lines.push(`  ${theme.fg("dim", mark)} ${theme.fg("dim", raw)}`);
+	}
+	return lines.map((l) => l.slice(0, Math.max(0, width)));
+}

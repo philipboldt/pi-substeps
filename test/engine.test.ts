@@ -264,3 +264,17 @@ async function vi_waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<v
 		await new Promise((resolve) => setTimeout(resolve, 1));
 	}
 }
+describe("StepEngine.onEvent", () => {
+	it("delivers every child event to onEvent listeners", async () => {
+		const { engine } = makeEngine({
+			script: (emit) => {
+				emit({ type: "tool_execution_start", toolName: "bash", args: { command: "ls" } });
+				emit({ type: "agent_settled" });
+			},
+		});
+		const seen: string[] = [];
+		engine.onEvent((_handle, event) => seen.push(event.type));
+		await engine.runStep(1);
+		expect(seen).toEqual(["tool_execution_start", "agent_settled"]);
+	});
+});
