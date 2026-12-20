@@ -22,7 +22,7 @@ import {
 } from "./prompt.ts";
 import { readResultReport, writeResultArtifact } from "./results.ts";
 import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
-import { MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
+import { kindDefaultTools, MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
 
 export interface StepActivity {
 	at: number;
@@ -285,7 +285,10 @@ export class StepEngine {
 				cwd: options.cwd ?? this.#deps.cwd,
 				model: this.#deps.model,
 				thinkingLevel: this.#deps.thinkingLevel,
-				tools: options.tools,
+				// Tool selection: an explicit per-run allowlist wins; otherwise a
+				// review/research step falls back to its kind's read-only default
+				// (PLAN.md 2.2), and "work" steps keep pi's default selection.
+				tools: options.tools ?? kindDefaultTools(step.kind),
 				handoff: handoffMode,
 			});
 			this.#activeChild = child;
@@ -321,6 +324,7 @@ export class StepEngine {
 				parentContext: options.context,
 				previousResults,
 				...(retryFeedback ? { retryFeedback } : {}),
+				...(step.kind ? { stepKind: step.kind } : {}),
 			});
 
 			this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);
@@ -453,6 +457,15 @@ export class StepEngine {
 			error: handle.error,
 			activities: handle.activities,
 		});
+	}
+
+	/**
+	 * Drop the engine's cached in-memory result for a step (plan editStep on a
+	 * pending step, or remove): a later run must not hand off a stale report
+	 * from the previous life of that step id. Durable artifacts are kept.
+	 */
+	resetStepResult(stepId: string): void {
+		this.#results.delete(stepId);
 	}
 
 	#addActivity(handle: RunHandle, kind: StepActivity["kind"], label: string): void {

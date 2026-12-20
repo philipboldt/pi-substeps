@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PlanStore } from "../src/plan.ts";
+import { kindDefaultTools, PlanStore } from "../src/plan.ts";
 
 function makeStore(): PlanStore {
 	const store = new PlanStore();
@@ -170,5 +170,147 @@ describe("dependsOn / effectiveDependencies", () => {
 		const store = makeStore();
 		const restored = PlanStore.restore(store.toJSON());
 		expect(restored.getPlan()!.steps.map((s) => s.dependsOn)).toEqual([[], ["s1"], ["s2"]]);
+	});
+});
+
+describe("plan editing ops (2.1)", () => {
+	it("add appends steps with continuing ids and resolves deps against existing steps", () => {
+		const store = makeStore();
+		const added = store.add([
+			{ title: "Ship", task: "Publish it", dependsOn: ["s2", "1"] },
+			{ title: "Celebrate", task: "Party" },
+		]);
+		expect(added.steps.map((s) => s.id)).toEqual(["s1", "s2", "s3", "s4", "s5"]);
+		expect(store.step("s4")!.dependsOn).toEqual(["s2", "s1"]);
+		// Default dependsOn for a new step without refs: the plan predecessor.
+		expect(store.step("s5")!.dependsOn).toEqual(["s4"]);
+		expect(store.getPlan()!.version).toBe(2);
+	});
+
+	it("add requires an existing plan and at least one step", () => {
+		const store = new PlanStore();
+		expect(() => store.add([{ title: "a", task: "b" }])).toThrow(/No plan set/);
+		const store2 = makeStore();
+		expect(() => store2.add([])).toThrow(/at least one/);
+	});
+
+	it("remove keeps survivor ids stable and strips removed ids from dependsOn", () => {
+		const store = makeStore();
+		store.markStatus("s2", "done");
+		const removed = store.remove(["s2"]);
+		expect(removed.steps.map((s) => s.id)).toEqual(["s1", "s3"]);
+		expect(store.step("s3")!.dependsOn).toEqual([]);
+		// Numeric refs still resolve by position after removal.
+		expect(store.step(2)!.id).toBe("s3");
+		expect(store.getPlan()!.version).toBe(2);
+	});
+
+	it("remove rejects unknown refs, empty lists, and the last step", () => {
+		const store = makeStore();
+		expect(() => store.remove([])).toThrow(/at least one/);
+		expect(() => store.remove(["s9"])).toThrow(/Unknown step/);
+		expect(() => store.remove(["s1", "s2", 3])).toThrow(/every step/);
+	});
+
+	it("reorder permutes steps; ids travel with their step", () => {
+		const store = makeStore();
+		store.markStatus("s1", "done");
+		const reordered = store.reorder([3, 1, 2]);
+		expect(reordered.steps.map((s) => s.id)).toEqual(["s3", "s1", "s2"]);
+		// Statuses stay attached to their step.
+		expect(store.step("s1")!.status).toBe("done");
+	});
+
+	it("reorder validates count and duplicates", () => {
+		const store = makeStore();
+		expect(() => store.reorder([1, 2])).toThrow(/exactly 3/);
+		expect(() => store.reorder([1, 1, 2])).toThrow(/more than once/);
+		expect(() => store.reorder([1, 2, "s9"])).toThrow(/Unknown step/);
+	});
+
+	it("editStep patches fields and reports the result-reset flag", () => {
+		const store = makeStore();
+		store.markStatus("s1", "done");
+		store.markStatus("s2", "pending");
+
+		const done = store.editStep("s1", { title: "Scout v2", kind: "review" });
+		expect(done.step.title).toBe("Scout v2");
+		expect(done.step.kind).toBe("review");
+		expect(done.step.status).toBe("done");
+		expect(done.resetResult).toBe(false);
+
+		const pending = store.editStep(2, { task: "New task text" });
+		expect(pending.step.task).toBe("New task text");
+		expect(pending.resetResult).toBe(true);
+	});
+
+	it("editStep validates patch, kind, and dependsOn refs", () => {
+		const store = makeStore();
+		expect(() => store.editStep("s1", {})).toThrow(/at least one/);
+		expect(() => store.editStep("s1", { title: "  " })).toThrow(/title/i);
+		expect(() => store.editStep("s1", { task: "" })).toThrow(/task/i);
+		expect(() => store.editStep("s1", { kind: "nope" as never })).toThrow(/Unknown step kind/);
+		expect(() => store.editStep("s1", { dependsOn: ["s1"] })).toThrow(/depends on itself/);
+		expect(() => store.editStep("s1", { dependsOn: ["s9"] })).toThrow(/unknown step/);
+		const outcome = store.editStep("s1", { dependsOn: ["3", "s2"] });
+		expect(outcome.step.dependsOn).toEqual(["s3", "s2"]);
+	});
+
+	it("clear drops the plan and returns a tombstone", () => {
+		const store = makeStore();
+		const tombstone = store.clear();
+		expect(store.getPlan()).toBeUndefined();
+		expect(tombstone.steps).toEqual([]);
+		expect(tombstone.version).toBe(2);
+		// A tombstone restores to no plan; a fresh setPlan restarts at s1.
+		expect(PlanStore.restore(tombstone).getPlan()).toBeUndefined();
+		store.setPlan("New", [{ title: "A", task: "a" }]);
+		expect(store.getPlan()!.steps.map((s) => s.id)).toEqual(["s1"]);
+	});
+
+	it("bumps the version on every content mutation (not on status marks)", () => {
+		const store = makeStore();
+		expect(store.getPlan()!.version).toBe(1);
+		store.markRunning(1);
+		store.markStatus("s1", "done");
+		expect(store.getPlan()!.version).toBe(1);
+		store.editStep("s1", { title: "x" });
+		expect(store.getPlan()!.version).toBe(2);
+	});
+
+	it("adopt restores a snapshot verbatim (ids, statuses, version, counter)", () => {
+		const source = makeStore();
+		source.remove(["s2"]);
+		source.markStatus("s1", "done");
+		const snapshot = source.toJSON();
+
+		const target = new PlanStore();
+		target.adopt(snapshot);
+		expect(target.getPlan()!.steps.map((s) => s.id)).toEqual(["s1", "s3"]);
+		expect(target.step("s1")!.status).toBe("done");
+		expect(target.getPlan()!.version).toBe(snapshot.version);
+		// The id counter continues after the highest existing id (s3 → next is s4).
+		target.add([{ title: "E", task: "e" }]);
+		expect(target.step("s4")!.title).toBe("E");
+		expect(() => target.adopt({ goal: "g", steps: [], createdAt: 1, updatedAt: 1 })).toThrow(/without steps/);
+	});
+
+	it("serializes and restores kinds and version", () => {
+		const store = makeStore();
+		store.editStep("s3", { kind: "research" });
+		const restored = PlanStore.restore(store.toJSON());
+		expect(restored.getPlan()!.version).toBe(store.getPlan()!.version);
+		expect(restored.step("s3")!.kind).toBe("research");
+		expect(restored.step("s1")!.kind).toBeUndefined();
+	});
+});
+
+describe("step kinds (2.2)", () => {
+	it("kindDefaultTools: review keeps bash, research has no bash, work has none", () => {
+		expect(kindDefaultTools(undefined)).toBeUndefined();
+		expect(kindDefaultTools("work")).toBeUndefined();
+		expect(kindDefaultTools("review")).toEqual(["read", "grep", "find", "ls", "bash"]);
+		expect(kindDefaultTools("research")).toEqual(["read", "ls", "find", "grep", "web_search", "web_fetch"]);
+		expect(kindDefaultTools("research")).not.toContain("bash");
 	});
 });

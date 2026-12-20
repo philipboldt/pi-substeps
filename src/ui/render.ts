@@ -50,7 +50,8 @@ export function renderStatus(planObject: Plan | undefined, run: RunHandle | unde
 	planObject.steps.forEach((step, i) => {
 		const marker = step.status === "running" ? "⏳" : statusIcon(step.status);
 		const attempts = step.attempts > 1 ? `  (attempt ${step.attempts}/${MAX_STEP_ATTEMPTS})` : "";
-		lines.push(`${marker} ${i + 1}. [${step.id}] ${step.title}${step.status === "running" ? "  (running)" : ""}${attempts}`);
+		const kind = step.kind && step.kind !== "work" ? ` [${step.kind}]` : "";
+		lines.push(`${marker} ${i + 1}. [${step.id}] ${step.title}${kind}${step.status === "running" ? "  (running)" : ""}${attempts}`);
 	});
 	if (run) {
 		lines.push("");

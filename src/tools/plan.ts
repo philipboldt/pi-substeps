@@ -1,42 +1,156 @@
 /**
- * substeps_plan tool: stores an ordered plan of steps. Each step later runs
- * with its own fresh subagent (clean context), one at a time.
+ * substeps_plan tool: plan editing instead of replace-only (PLAN.md 2.1).
+ *
+ * Operations:
+ * - set (default): replace the whole plan (goal + steps)
+ * - add: append steps to the existing plan
+ * - remove: delete steps by ref (ids of survivors stay stable)
+ * - reorder: give the step refs in a new order
+ * - editStep: patch one step (title/task/dependsOn/kind); a done step keeps
+ *   its result, a pending step gets its cached result reset
+ * - clear: drop the whole plan (same effect as /substeps clear)
  */
 
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { STEP_KINDS, type PlanStepInput } from "../plan.ts";
+import { errorResult } from "../ui/render.ts";
 import type { SubstepsToolContext } from "./context.ts";
 
+const STEP_REF = Type.Union([Type.String(), Type.Number()], {
+	description: "Step ref: id like 's1', or 1-based number",
+});
+
 export function createSubstepsPlanTool(deps: SubstepsToolContext) {
+	const { plan, engine, persist } = deps;
+
+	const stepShape = Type.Object({
+		title: Type.String({ description: "Short step title" }),
+		task: Type.String({ description: "Full task description for the subagent executing this step" }),
+		dependsOn: Type.Optional(
+			Type.Array(Type.String({ description: "Step ref this step depends on (id like 's1', or 1-based number as string)" }), {
+				description: "Step ids whose reports are handed to this step automatically. Default: the previous step (first step: none).",
+			}),
+		),
+		kind: Type.Optional(
+			Type.Union(STEP_KINDS.map((k) => Type.Literal(k)), {
+				description: "Step kind: 'work' (default: full toolset), 'review' (read-only tools + verdict/issues output contract), 'research' (read + web tools, no bash).",
+			}),
+		),
+	});
+
+	/** Render the plan summary shared by all ops. */
+	const summary = (): string => {
+		const planObject = plan.getPlan();
+		if (!planObject) return "No plan set. Call again with op 'set' (goal + steps) to create one.";
+		const lines = planObject.steps.map((s, i) => {
+			const kind = s.kind && s.kind !== "work" ? ` [${s.kind}]` : "";
+			return `${i + 1}. [${s.id}] ${s.title}${kind} — ${s.status}`;
+		});
+		return `Plan: ${planObject.goal} (${planObject.steps.length} steps)\n\n${lines.join("\n")}\n\nRun a step with substeps_step, review the result, then continue.`;
+	};
+
 	return defineTool({
 		name: "substeps_plan",
-		label: "Substeps: set plan",
+		label: "Substeps: plan",
 		description:
-			"Store an ordered plan of steps for sequential subagents. Each step will later be executed by its own fresh subagent (clean context), one at a time. Call this once after planning; refine with new calls if needed (replaces the plan).",
+			"Create or edit the ordered plan of steps for sequential subagents. op 'set' (default) replaces the whole plan; 'add' appends steps; 'remove' deletes steps by ref; 'reorder' reorders; 'editStep' patches one step (title/task/dependsOn/kind — a done step keeps its result); clear: true drops the plan. Each step runs with its own fresh subagent (clean context), one at a time.",
 		parameters: Type.Object({
-			goal: Type.String({ description: "The overall goal all steps work toward" }),
-			steps: Type.Array(
-				Type.Object({
-					title: Type.String({ description: "Short step title" }),
-					task: Type.String({ description: "Full task description for the subagent executing this step" }),
-					dependsOn: Type.Optional(
-						Type.Array(Type.String({ description: "Step ref this step depends on (id like 's1', or 1-based number as string)" }), {
-							description:
-								"Step ids whose reports are handed to this step automatically. Default: the previous step (first step: none).",
-						}),
-					),
+			op: Type.Optional(
+				Type.Union([Type.Literal("set"), Type.Literal("add"), Type.Literal("remove"), Type.Literal("reorder"), Type.Literal("editStep")], {
+					description: "Editing operation. Default 'set' (replace the plan).",
 				}),
-				{ description: "Ordered steps, first runs first" },
 			),
+			clear: Type.Optional(Type.Boolean({ description: "Drop the whole plan (same as /substeps clear)." })),
+			goal: Type.Optional(Type.String({ description: "The overall goal all steps work toward (required for op 'set')" })),
+			steps: Type.Optional(
+				Type.Array(stepShape, { description: "Steps for op 'set' (ordered, first runs first) or op 'add' (appended after the current steps)" }),
+			),
+			remove: Type.Optional(Type.Array(STEP_REF, { description: "Step refs to remove (op 'remove')" })),
+			order: Type.Optional(Type.Array(STEP_REF, { description: "All current step refs in the new order (op 'reorder')" })),
+			step: Type.Optional(STEP_REF),
+			title: Type.Optional(Type.String({ description: "New title (op 'editStep')" })),
+			task: Type.Optional(Type.String({ description: "New task text (op 'editStep')" })),
+			dependsOn: Type.Optional(Type.Array(Type.String(), { description: "New dependsOn refs (op 'editStep')" })),
+			kind: Type.Optional(Type.Union(STEP_KINDS.map((k) => Type.Literal(k)), { description: "New step kind (op 'editStep')" })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-			const planObject = deps.plan.setPlan(params.goal, params.steps);
-			deps.persist(planObject);
-			const summary = planObject.steps.map((s, i) => `${i + 1}. [${s.id}] ${s.title}`).join("\n");
-			return {
-				content: [{ type: "text", text: `Plan set (${planObject.steps.length} steps).\n\n${summary}\n\nRun step 1 with substeps_step, review the result, then continue.` }],
-				details: { stepCount: planObject.steps.length },
-			};
+			const op = params.op ?? "set";
+
+			try {
+				if (params.clear === true) {
+					if (!plan.getPlan()) return errorResult("No plan to clear.");
+					const tombstone = plan.clear();
+					persist(tombstone as never);
+					return {
+						content: [{ type: "text", text: "Plan cleared. Call again with op 'set' (goal + steps) to create a new plan." }],
+						details: { op: "clear" },
+					};
+				}
+
+				if (op === "set") {
+					if (!params.goal) return errorResult("op 'set' needs a goal.");
+					if (!params.steps || params.steps.length === 0) return errorResult("op 'set' needs at least one step.");
+					const planObject = plan.setPlan(params.goal, params.steps as PlanStepInput[]);
+					persist(planObject);
+					return {
+						content: [{ type: "text", text: `Plan set (${planObject.steps.length} steps).\n\n${summary()}` }],
+						details: { op: "set", stepCount: planObject.steps.length },
+					};
+				}
+
+				if (op === "add") {
+					if (!params.steps || params.steps.length === 0) return errorResult("op 'add' needs at least one step.");
+					const planObject = plan.add(params.steps as PlanStepInput[]);
+					persist(planObject);
+					return {
+						content: [{ type: "text", text: `Added ${params.steps.length} step(s).\n\n${summary()}` }],
+						details: { op: "add", added: params.steps.length },
+					};
+				}
+
+				if (op === "remove") {
+					if (!params.remove || params.remove.length === 0) return errorResult("op 'remove' needs step refs in 'remove'.");
+					// Resolve + reset cached results before the store drops the steps.
+					const removedIds = params.remove.map((ref) => plan.step(ref)?.id).filter((id): id is string => !!id);
+					const planObject = plan.remove(params.remove as Array<string | number>);
+					for (const id of removedIds) engine.resetStepResult(id);
+					persist(planObject);
+					return {
+						content: [{ type: "text", text: `Removed ${removedIds.length} step(s)${removedIds.length ? ` (${removedIds.join(", ")})` : ""}.\n\n${summary()}` }],
+						details: { op: "remove", removed: removedIds },
+					};
+				}
+
+				if (op === "reorder") {
+					if (!params.order || params.order.length === 0) return errorResult("op 'reorder' needs all step refs in 'order'.");
+					const planObject = plan.reorder(params.order as Array<string | number>);
+					persist(planObject);
+					return {
+						content: [{ type: "text", text: `Reordered.\n\n${summary()}` }],
+						details: { op: "reorder" },
+					};
+				}
+
+				// op === "editStep"
+				if (params.step == null) return errorResult("op 'editStep' needs a step ref.");
+				const outcome = plan.editStep(params.step, {
+					...(params.title !== undefined ? { title: params.title } : {}),
+					...(params.task !== undefined ? { task: params.task } : {}),
+					...(params.dependsOn !== undefined ? { dependsOn: params.dependsOn } : {}),
+					...(params.kind !== undefined ? { kind: params.kind } : {}),
+				});
+				if (outcome.resetResult) engine.resetStepResult(outcome.step.id);
+				const planObject = plan.getPlan()!;
+				persist(planObject);
+				const note = outcome.resetResult ? " (not a done step — any cached result was reset)" : " (done step kept its result)";
+				return {
+					content: [{ type: "text", text: `Edited step ${outcome.step.id}.${note}\n\n${summary()}` }],
+					details: { op: "editStep", stepId: outcome.step.id },
+				};
+			} catch (error) {
+				return errorResult(error instanceof Error ? error.message : String(error));
+			}
 		},
 	});
 }

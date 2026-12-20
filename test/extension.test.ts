@@ -62,8 +62,12 @@ describe("substeps extension wiring", () => {
 
 		expect(notifications[0].message).toContain("Plan cleared");
 		const status = await tools.get("substeps_status")!.definition.execute("tc-status", {}, undefined, undefined, clearCtx);
-		expect(status.content[0].text).toContain("—");
-		expect(entries.filter((e) => e.customType === "substeps-plan").length).toBeGreaterThanOrEqual(2);
+		expect(status.content[0].text).toContain("No plan set");
+		// Tombstone entry persisted: steps: [] so a later restore yields no plan.
+		const planEntries = entries.filter((e) => e.customType === "substeps-plan");
+		expect(planEntries.length).toBeGreaterThanOrEqual(2);
+		const tombstone = planEntries[planEntries.length - 1].data as { steps: unknown[] };
+		expect(tombstone.steps).toEqual([]);
 	});
 
 	it("session_start restores a persisted plan", async () => {
@@ -201,5 +205,57 @@ describe("session_start orphan reconciliation", () => {
 		const runsDir = join(makeRunsDir(), "nope");
 		// Reaching here without throwing is the assertion.
 		await fireSessionStart({ runsDir, aliveProbe: () => true, reconcileKill: () => {} });
+	});
+});
+describe("session_start plan restore: versions + verbatim adopt (2.1)", () => {
+	async function restoreFrom(branch: unknown[], options: Parameters<typeof substepsExtension>[1] = {}) {
+		const fresh = mockPi();
+		substepsExtension(fresh.pi, { runsDir: tempDir("substeps-ext-ver-"), ...options });
+		const ctx = { sessionManager: { getBranch: () => branch } } as never;
+		for (const handler of fresh.sessionStartHandlers) await handler({}, ctx);
+		const status = await fresh.tools.get("substeps_status")!.definition.execute("tc", {}, undefined, undefined, fakeCtx().ctx);
+		return status.content[0].text as string;
+	}
+
+	it("adopts a snapshot verbatim: non-sequential ids, dependsOn, kinds, statuses survive", async () => {
+		const text = await restoreFrom([
+			{
+				type: "custom",
+				customType: "substeps-plan",
+				data: {
+					goal: "G",
+					steps: [
+						{ id: "s1", title: "A", task: "a", status: "done", attempts: 1 },
+						{ id: "s3", title: "B", task: "b", status: "pending", attempts: 0, dependsOn: ["s1"], kind: "review" },
+					],
+					createdAt: 1,
+					updatedAt: 2,
+					version: 4,
+				},
+			},
+		]);
+		expect(text).toContain("[s1] A");
+		expect(text).toContain("[s3] B [review]");
+		// The s1 mark is preserved (no rebuild through setPlan).
+		expect(text).toContain("✓ 1.");
+	});
+
+	it("prefers the entry with the highest version over branch position", async () => {
+		const entry = (version: number, goal: string) => ({
+			type: "custom",
+			customType: "substeps-plan",
+			data: { goal, steps: [{ id: "s1", title: goal, task: "t", status: "pending", attempts: 0 }], createdAt: 1, updatedAt: 1, version },
+		});
+		// Stale v5 entry sits AFTER the fresher v7 entry in branch order.
+		const text = await restoreFrom([entry(5, "Older"), entry(7, "Fresher"), entry(5, "Stale tail")]);
+		expect(text).toContain("Goal: Fresher");
+		expect(text).not.toContain("Goal: Older");
+	});
+
+	it("legacy entries without a version still restore (version 0)", async () => {
+		const text = await restoreFrom([
+			{ type: "custom", customType: "substeps-plan", data: { goal: "Legacy", steps: [{ id: "s1", title: "L", task: "l", status: "pending", attempts: 0 }], createdAt: 1, updatedAt: 1 } },
+		]);
+		expect(text).toContain("Goal: Legacy");
 	});
 });

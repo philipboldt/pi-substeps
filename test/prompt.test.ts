@@ -194,3 +194,49 @@ describe("expandTaskPlaceholders", () => {
 		expect(out).toBe("A text with {steps.s1} inside B");
 	});
 });
+
+describe("step kinds in the prompt (2.2)", () => {
+	it("work/undefined keeps the plain reporting section", () => {
+		const plain = buildStepPrompt(basePrompt());
+		const work = buildStepPrompt(basePrompt({ stepKind: "work" }));
+		for (const prompt of [plain, work]) {
+			expect(prompt).toContain("## Reporting");
+			expect(prompt).toContain("- What you did and what the outcome was");
+			expect(prompt).not.toContain("## Role: reviewer");
+			expect(prompt).not.toContain("## Role: researcher");
+			expect(prompt).not.toContain("Verdict: pass");
+		}
+	});
+
+	it("review steps get the reviewer role and the verdict/issues output contract", () => {
+		const prompt = buildStepPrompt(basePrompt({ stepKind: "review" }));
+		expect(prompt).toContain("## Role: reviewer");
+		expect(prompt).toContain("evaluate the work handed to you");
+		expect(prompt).toContain("Do not fix issues yourself");
+		expect(prompt).toContain("`Verdict: pass` or `Verdict: fail`");
+		expect(prompt).toContain("`## Issues`");
+		expect(prompt).toContain("## Reporting");
+		// Verdict contract replaces the generic work-reporting bullets.
+		expect(prompt).not.toContain("- Files created/changed (paths)");
+	});
+
+	it("research steps get the researcher role and stay report-shaped", () => {
+		const prompt = buildStepPrompt(basePrompt({ stepKind: "research" }));
+		expect(prompt).toContain("## Role: researcher");
+		expect(prompt).toContain("read-only research step");
+		expect(prompt).toContain("bash is not available");
+		expect(prompt).toContain("- What you did and what the outcome was");
+		expect(prompt).not.toContain("Verdict");
+	});
+
+	it("the plan overview carries kind badges", () => {
+		expect(
+			buildPlanOverview([
+				{ id: "s1", title: "Build", status: "done", kind: "work" },
+				{ id: "s2", title: "Review", status: "pending", kind: "review" },
+				{ id: "s3", title: "Research", status: "pending", kind: "research" },
+				{ id: "s4", title: "Legacy", status: "pending" },
+			]),
+		).toBe("- [done] s1: Build\n- [pending] s2: Review [review]\n- [pending] s3: Research [research]\n- [pending] s4: Legacy");
+	});
+});

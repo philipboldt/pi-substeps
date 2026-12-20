@@ -2,7 +2,7 @@
  * substeps_plan tool tests: store + persist + status reflection.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { StepEngine } from "../../src/engine.ts";
 import { PlanStore } from "../../src/plan.ts";
 import { createSubstepsPlanTool } from "../../src/tools/plan.ts";
@@ -95,5 +95,99 @@ describe("substeps_plan tool", () => {
 		const status = await tools.get("substeps_status")!.definition.execute("tc2", {}, undefined, undefined, ctx);
 		expect(status.content[0].text).toContain("Ship it");
 		expect(status.content[0].text).toContain("[s1] Scout");
+	});
+});
+describe("substeps_plan tool: editing ops (2.1)", () => {
+	async function exec(tools: ReturnType<typeof makeTools>["tools"], params: Record<string, unknown>): Promise<{ text: string; isError?: boolean }> {
+		const { ctx } = fakeCtx();
+		const result = await tools.get("substeps_plan")!.definition.execute("tc", params, undefined, undefined, ctx);
+		return { text: result.content[0].text, ...(result.isError ? { isError: true } : {}) };
+	}
+
+	it("op 'set' is the default and stores kinds", async () => {
+		const { tools, plan } = makeTools();
+		const result = await exec(tools, {
+			goal: "Ship it",
+			steps: [
+				{ title: "Build", task: "Build it" },
+				{ title: "Review", task: "Review it", kind: "review" },
+			],
+		});
+		expect(result.text).toContain("Plan set (2 steps)");
+		expect(plan.step("s2")!.kind).toBe("review");
+		expect(plan.getPlan()!.version).toBe(1);
+	});
+
+	it("op 'add' appends after the current steps", async () => {
+		const { tools, plan, persisted } = makeTools();
+		await exec(tools, { goal: "G", steps: [{ title: "A", task: "a" }] });
+		const result = await exec(tools, { op: "add", steps: [{ title: "B", task: "b", kind: "research" }] });
+		expect(result.text).toContain("Added 1 step(s)");
+		expect(plan.getPlan()!.steps.map((s) => s.id)).toEqual(["s1", "s2"]);
+		expect(plan.step("s2")!.kind).toBe("research");
+		expect(persisted).toHaveLength(2);
+	});
+
+	it("op 'remove' deletes steps and reports the removed ids", async () => {
+		const { tools, plan } = makeTools();
+		await exec(tools, { goal: "G", steps: [{ title: "A", task: "a" }, { title: "B", task: "b" }, { title: "C", task: "c" }] });
+		const result = await exec(tools, { op: "remove", remove: ["s2"] });
+		expect(result.text).toContain("Removed 1 step(s) (s2)");
+		expect(plan.getPlan()!.steps.map((s) => s.id)).toEqual(["s1", "s3"]);
+	});
+
+	it("op 'reorder' applies the new order", async () => {
+		const { tools, plan } = makeTools();
+		await exec(tools, { goal: "G", steps: [{ title: "A", task: "a" }, { title: "B", task: "b" }] });
+		const result = await exec(tools, { op: "reorder", order: ["s2", 1] });
+		expect(result.text).toContain("Reordered");
+		expect(plan.getPlan()!.steps.map((s) => s.title)).toEqual(["B", "A"]);
+	});
+
+	it("op 'editStep' patches a pending step and resets its cached result", async () => {
+		const { tools, plan } = makeTools();
+		await exec(tools, { goal: "G", steps: [{ title: "A", task: "a" }, { title: "B", task: "b" }] });
+		const result = await exec(tools, { op: "editStep", step: "s1", task: "A v2", kind: "review" });
+		expect(result.text).toContain("Edited step s1");
+		expect(result.text).toContain("cached result was reset");
+		expect(plan.step("s1")!.task).toBe("A v2");
+		expect(plan.step("s1")!.kind).toBe("review");
+	});
+
+	it("op 'editStep' on a done step keeps its result", async () => {
+		const { tools, plan, engine } = makeTools();
+		await exec(tools, { goal: "G", steps: [{ title: "A", task: "a" }] });
+		plan.markStatus("s1", "done");
+		const resetSpy = vi.spyOn(engine, "resetStepResult");
+		const result = await exec(tools, { op: "editStep", step: 1, title: "A v2" });
+		expect(result.text).toContain("done step kept its result");
+		expect(plan.step("s1")!.status).toBe("done");
+		expect(resetSpy).not.toHaveBeenCalled();
+	});
+
+	it("clear: true drops the plan and persists a tombstone", async () => {
+		const { tools, plan, persisted } = makeTools();
+		await exec(tools, { goal: "G", steps: [{ title: "A", task: "a" }] });
+		const result = await exec(tools, { clear: true });
+		expect(result.text).toContain("Plan cleared");
+		expect(plan.getPlan()).toBeUndefined();
+		const tombstone = persisted[persisted.length - 1] as { steps: unknown[] };
+		expect(tombstone.steps).toEqual([]);
+	});
+
+	it("surfaces editing errors without throwing", async () => {
+		const { tools } = makeTools();
+		const noPlan = await exec(tools, { op: "add", steps: [{ title: "A", task: "a" }] });
+		expect(noPlan.isError).toBe(true);
+		expect(noPlan.text).toContain("No plan set");
+
+		await exec(tools, { goal: "G", steps: [{ title: "A", task: "a" }, { title: "B", task: "b" }] });
+		const unknown = await exec(tools, { op: "editStep", step: "s9", title: "x" });
+		expect(unknown.isError).toBe(true);
+		expect(unknown.text).toContain("Unknown step");
+
+		const missing = await exec(tools, { op: "editStep", step: "s1" });
+		expect(missing.isError).toBe(true);
+		expect(missing.text).toContain("at least one");
 	});
 });

@@ -3,7 +3,13 @@
  * context handoff: prior step reports are collected by the engine and passed
  * in as `previousResults`, and literal {previous} / {steps.sN} placeholders in
  * task text are expanded before the spawn (subagents-ex convention).
+ *
+ * Step kinds (PLAN.md 2.2) shape the prompt: a review step gets the
+ * reviewer role + a Verdict/Issues output contract (stew675/pi-orchestration
+ * validator pattern); a research step is scoped to read-only + web tools.
  */
+
+import type { StepKind } from "./plan.ts";
 
 /** Which earlier step reports the child prompt includes automatically. */
 export type HandoffMode = "all" | "deps" | "none";
@@ -39,6 +45,8 @@ export interface StepPrompt {
 	 * fresh child can pick up where it left off.
 	 */
 	retryFeedback?: { attempt: number; reason: string };
+	/** Step kind: work (default) | review | research. */
+	stepKind?: StepKind;
 }
 
 export function buildStepPrompt(prompt: StepPrompt): string {
@@ -55,6 +63,25 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 		`## Your step: ${prompt.stepTitle}`,
 		prompt.stepTask,
 	];
+
+	if (prompt.stepKind === "review") {
+		parts.push(
+			"",
+			"## Role: reviewer",
+			"",
+			"This is a review step: you evaluate the work handed to you against the overall goal.",
+			"Inspect the code/workspace directly — you have read-only tools (plus bash for verification",
+			"commands like tests). Do not fix issues yourself; report them.",
+		);
+	} else if (prompt.stepKind === "research") {
+		parts.push(
+			"",
+			"## Role: researcher",
+			"",
+			"This is a read-only research step: gather and analyze information (read/grep/find/ls +",
+			"web tools), then report findings. No files are written and bash is not available.",
+		);
+	}
 
 	if (prompt.parentContext && prompt.parentContext.trim().length > 0) {
 		parts.push("", "## Context from the orchestrator", prompt.parentContext.trim());
@@ -89,18 +116,34 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 	parts.push(
 		"",
 		"## Reporting",
-		"When done, end with a concise report:",
-		"- What you did and what the outcome was",
-		"- Files created/changed (paths)",
-		"- Commands/tests run and their results",
-		"- Open questions or issues the orchestrator should know about",
+		...(prompt.stepKind === "review"
+			? [
+					"End with a concise review report whose FIRST line is the verdict:",
+					"",
+					"- `Verdict: pass` or `Verdict: fail` (exactly this form, on its own line)",
+					"- `## Issues` — a numbered list of concrete issues (file path + description +",
+					"  severity); write `none` when the review found nothing",
+					"- What you checked, and commands/tests run with their results",
+			]
+			: [
+					"When done, end with a concise report:",
+					"- What you did and what the outcome was",
+					"- Files created/changed (paths)",
+					"- Commands/tests run and their results",
+					"- Open questions or issues the orchestrator should know about",
+			]),
 	);
 
 	return parts.join("\n");
 }
 
-export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string }>): string {
-	return steps.map((step) => `- [${step.status}] ${step.id}: ${step.title}`).join("\n");
+export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string; kind?: string }>): string {
+	return steps
+		.map((step) => {
+			const kind = step.kind && step.kind !== "work" ? ` [${step.kind}]` : "";
+			return `- [${step.status}] ${step.id}: ${step.title}${kind}`;
+		})
+		.join("\n");
 }
 
 /** Literal placeholders in task text: {previous} and {steps.sN} / {steps.N}. */

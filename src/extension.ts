@@ -138,9 +138,14 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 			}
 
 			if (sub === "clear") {
-				plan.setPlan("—", [{ title: "—", task: "—" }]);
-				plan.markStatus("s1", "done");
-				persist(plan.toJSON());
+				if (!plan.getPlan()) {
+					ctx.ui.notify("No plan set", "warning");
+					return;
+				}
+				// Real clear (PLAN.md 0.5): drop the store, persist a tombstone
+				// entry (steps: [] → restore yields no plan). No dummy "—" plan.
+				const tombstone = plan.clear();
+				persist(tombstone as Plan);
 				ctx.ui.notify("Plan cleared (re-set with substeps_plan)", "info");
 				return;
 			}
@@ -183,23 +188,25 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 		}
 		try {
 			const entries = ctx.sessionManager.getBranch();
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const entry = entries[i];
+			// Stale-restore detection (PLAN.md 2.1): branch position alone is not
+			// trustworthy (compaction, re-planning), so among all persisted plan
+			// entries the one with the highest version wins (ties: later entry).
+			let best: { version: number; data: Plan } | undefined;
+			for (const entry of entries) {
 				if (entry.type === "custom" && entry.customType === PLAN_ENTRY_TYPE) {
-					const restored = PlanStore.restore(entry.data);
-					if (restored.getPlan()) {
-						// Merge the restored store into the live one: replace contents
-						// (carrying dependsOn so the automatic handoff survives reloads).
-						plan.setPlan(
-							restored.getPlan()!.goal,
-							restored.getPlan()!.steps.map((s) => ({ title: s.title, task: s.task, ...(s.dependsOn ? { dependsOn: s.dependsOn } : {}) })),
-						);
-						for (const step of restored.getPlan()!.steps) {
-							plan.markStatus(step.id, step.status);
-						}
-						break;
+					const data = entry.data as Plan | undefined;
+					const restored = PlanStore.restore(data);
+					const restoredPlan = restored.getPlan();
+					if (restoredPlan) {
+						const version = restoredPlan.version ?? 0;
+						if (!best || version >= best.version) best = { version, data: restoredPlan };
 					}
 				}
+			}
+			if (best) {
+				// Adopt verbatim: ids, statuses, attempts, dependsOn, kinds, and
+				// the version all survive (no rebuild through setPlan()).
+				plan.adopt(best.data);
 			}
 			plan.recover();
 		} catch {

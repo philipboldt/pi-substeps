@@ -701,3 +701,69 @@ describe("steering", () => {
 		await expect(engine.steer(1, "   ")).rejects.toThrow(/must not be empty/);
 	});
 });
+
+describe("step kinds (2.2)", () => {
+	/** Engine whose createChild records the CreateChildOptions it receives. */
+	function makeKindEngine(kind: "work" | "review" | "research") {
+		const plan = new PlanStore();
+		plan.setPlan("Goal", [
+			{ title: "Build", task: "Do it", kind: "work" },
+			{ title: "Review pass", task: "Review it", kind: "review" },
+			{ title: "Research pass", task: "Research it", kind: "research" },
+		]);
+		const options: import("../src/child/types.ts").CreateChildOptions[] = [];
+		const children: FakeChild[] = [];
+		const engine = new StepEngine({
+			plan,
+			createChild: async (opts) => {
+				options.push(opts);
+				const child = new FakeChild();
+				children.push(child);
+				return child;
+			},
+		});
+		return { engine, plan, options, children };
+	}
+
+	it("review steps hand the child the read-only tool default and the reviewer prompt", async () => {
+		const { engine, options, children } = makeKindEngine("review");
+		await engine.runStep(2);
+		expect(options[0].tools).toEqual(["read", "grep", "find", "ls", "bash"]);
+		const prompt = children[0].prompts[0];
+		expect(prompt).toContain("## Role: reviewer");
+		expect(prompt).toContain("Verdict: pass");
+		// The plan overview shows the kind badge.
+		expect(prompt).toContain("[running] s2: Review pass [review]");
+	});
+
+	it("research steps get read+web tools without bash", async () => {
+		const { engine, options, children } = makeKindEngine("research");
+		await engine.runStep(3);
+		expect(options[0].tools).toEqual(["read", "ls", "find", "grep", "web_search", "web_fetch"]);
+		expect(options[0].tools).not.toContain("bash");
+		expect(children[0].prompts[0]).toContain("## Role: researcher");
+	});
+
+	it("work steps keep pi's default tool selection (no allowlist)", async () => {
+		const { engine, options } = makeKindEngine("work");
+		await engine.runStep(1);
+		expect(options[0].tools).toBeUndefined();
+	});
+
+	it("an explicit per-run tools allowlist overrides the kind default", async () => {
+		const { engine, options } = makeKindEngine("review");
+		await engine.runStep(2, { tools: ["read", "bash"] });
+		expect(options[0].tools).toEqual(["read", "bash"]);
+	});
+
+	it("resetStepResult drops the cached report so later handoffs stay fresh", async () => {
+		const { engine, children } = makeEngine();
+		await engine.runStep(1); // s1 done → its report is cached for the handoff
+		await engine.runStep(2);
+		expect(children[1].prompts[0]).toContain("Results of previous steps");
+
+		engine.resetStepResult("s1");
+		await engine.runStep(2); // s2 depends on s1; cache gone → no stale section
+		expect(children[2].prompts[0]).not.toContain("Results of previous steps");
+	});
+});

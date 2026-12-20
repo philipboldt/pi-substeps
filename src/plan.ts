@@ -3,13 +3,39 @@
  * list of steps. Steps transition pending -> running -> done|error|aborted.
  *
  * Serialization format is stable and persisted through pi.appendEntry() so a
- * plan survives session reloads and branch navigation.
+ * plan survives session reloads and branch navigation. Plans are editable:
+ * setPlan replaces everything, while add/remove/reorder/editStep mutate in
+ * place (step ids stay stable; a done step's result survives an edit). A
+ * version counter on every content mutation lets session_start restore pick
+ * the freshest persisted entry instead of trusting entry position.
  */
 
 export type StepStatus = "pending" | "running" | "done" | "error" | "aborted";
 
 /** Cap on a step's attempts (substeps-ex retries convention: max 3 total). */
 export const MAX_STEP_ATTEMPTS = 3;
+
+/** Step kinds (PLAN.md 2.2): drive the child's default toolset + prompt role. */
+export const STEP_KINDS = ["work", "review", "research"] as const;
+export type StepKind = (typeof STEP_KINDS)[number];
+
+/**
+ * Default child tool allowlist per kind (PLAN.md 2.2). "work" has no entry
+ * (pi's default tool selection applies); review is read-mostly but keeps
+ * bash for verification runs; research is read + web only, no bash.
+ * Unknown tool names in a --tools allowlist are simply ignored by pi.
+ */
+export const KIND_DEFAULT_TOOLS: Partial<Record<StepKind, string[]>> = {
+	review: ["read", "grep", "find", "ls", "bash"],
+	research: ["read", "ls", "find", "grep", "web_search", "web_fetch"],
+};
+
+/** Default child tool allowlist for a step kind (undefined for "work"). */
+export function kindDefaultTools(kind: StepKind | undefined): string[] | undefined {
+	if (!kind || kind === "work") return undefined;
+	const tools = KIND_DEFAULT_TOOLS[kind];
+	return tools ? [...tools] : undefined;
+}
 
 export interface PlanStep {
 	id: string;
@@ -18,11 +44,13 @@ export interface PlanStep {
 	status: StepStatus;
 	attempts: number;
 	/**
-	 * Resolved step ids this step depends on (normalized at setPlan time).
+	 * Resolved step ids this step depends on (normalized at set/add/edit time).
 	 * Absent on legacy plans restored from old entries: effectiveDependencies()
 	 * then falls back to the previous step.
 	 */
 	dependsOn?: string[];
+	/** Step kind: work (default) | review | research. */
+	kind?: StepKind;
 }
 
 export interface Plan {
@@ -30,6 +58,12 @@ export interface Plan {
 	steps: PlanStep[];
 	createdAt: number;
 	updatedAt: number;
+	/**
+	 * Bumped on every content mutation (set/add/remove/reorder/editStep).
+	 * Absent on legacy entries (treated as 0); session_start restore prefers
+	 * the entry with the highest version over branch position.
+	 */
+	version?: number;
 }
 
 export interface PlanStepInput {
@@ -40,6 +74,32 @@ export interface PlanStepInput {
 	 * context handoff collects their reports. Default: the previous step.
 	 */
 	dependsOn?: string[];
+	/** Step kind: work (default) | review | research. */
+	kind?: StepKind;
+}
+
+/** Field patch for editStep; at least one field must be present. */
+export interface PlanStepPatch {
+	title?: string;
+	task?: string;
+	dependsOn?: string[];
+	kind?: StepKind;
+}
+
+/** Result of a PlanStore mutation: the plan plus whether the target step was reset. */
+export interface EditStepOutcome {
+	step: PlanStep;
+	/** True when the edited step was pending (a stale cached result was reset). */
+	resetResult: boolean;
+}
+
+/** Snapshot persisted for a cleared plan (steps: [] → restore yields no plan). */
+export interface PlanTombstone {
+	goal: string;
+	steps: [];
+	createdAt: number;
+	updatedAt: number;
+	version: number;
 }
 
 export class PlanStore {
@@ -54,10 +114,7 @@ export class PlanStore {
 	setPlan(goal: string, steps: PlanStepInput[]): Plan {
 		if (!goal || goal.trim().length === 0) throw new Error("Plan goal must not be empty");
 		if (steps.length === 0) throw new Error("Plan needs at least one step");
-		for (const step of steps) {
-			if (!step.title || step.title.trim().length === 0) throw new Error("Every step needs a title");
-			if (!step.task || step.task.trim().length === 0) throw new Error(`Step "${step.title}" needs a task`);
-		}
+		for (const step of steps) validateStepInput(step);
 		this.#counter = 0;
 		const built: PlanStep[] = steps.map((step) => ({
 			id: `s${++this.#counter}`,
@@ -66,37 +123,158 @@ export class PlanStore {
 			status: "pending" as StepStatus,
 			attempts: 0,
 			...(step.dependsOn !== undefined ? { dependsOn: [...step.dependsOn] } : {}),
+			...(step.kind !== undefined ? { kind: step.kind } : {}),
 		}));
-
-		// Resolve dependency refs against the fresh plan; absent dependsOn
-		// defaults to the previous step (first step: none).
-		const byRef = (raw: string): PlanStep | undefined => {
-			const id = raw.trim().toLowerCase();
-			return built.find((step) => step.id === id) ?? built[Number.parseInt(id, 10) - 1];
-		};
-		built.forEach((step, index) => {
-			if (step.dependsOn === undefined) {
-				step.dependsOn = index > 0 ? [built[index - 1].id] : [];
-				return;
-			}
-			const resolved: string[] = [];
-			for (const raw of step.dependsOn) {
-				if (typeof raw !== "string") throw new Error(`Step "${step.title}" has a non-string dependsOn entry`);
-				const target = byRef(raw);
-				if (!target) throw new Error(`Step "${step.title}" depends on unknown step "${raw}"`);
-				if (target.id === step.id) throw new Error(`Step "${step.title}" depends on itself`);
-				if (!resolved.includes(target.id)) resolved.push(target.id);
-			}
-			step.dependsOn = resolved;
-		});
+		this.#resolveDependencies(built, built);
 
 		this.#plan = {
 			goal: goal.trim(),
 			steps: built,
 			createdAt: Date.now(),
 			updatedAt: Date.now(),
+			version: 1,
 		};
 		return this.#plan;
+	}
+
+	/**
+	 * Append steps to the existing plan (ids continue after the highest
+	 * existing one; dependsOn refs may target existing steps). The plan must
+	 * already exist.
+	 */
+	add(steps: PlanStepInput[]): Plan {
+		const plan = this.#requirePlan();
+		if (steps.length === 0) throw new Error("Plan needs at least one step to add");
+		for (const step of steps) validateStepInput(step);
+		const built: PlanStep[] = steps.map((step) => ({
+			id: `s${++this.#counter}`,
+			title: step.title.trim(),
+			task: step.task.trim(),
+			status: "pending" as StepStatus,
+			attempts: 0,
+			...(step.dependsOn !== undefined ? { dependsOn: [...step.dependsOn] } : {}),
+			...(step.kind !== undefined ? { kind: step.kind } : {}),
+		}));
+		plan.steps.push(...built);
+		this.#resolveDependencies(built, plan.steps);
+		this.#bump();
+		return plan;
+	}
+
+	/**
+	 * Remove steps by ref. Ids stay stable for the survivors (a removed s1
+	 * does not renumber s2/s3), and the removed ids are dropped from every
+	 * remaining dependsOn list. At least one step must survive (clear the
+	 * whole plan with clear()).
+	 */
+	remove(refs: Array<string | number>): Plan {
+		const plan = this.#requirePlan();
+		if (refs.length === 0) throw new Error("remove needs at least one step ref");
+		const removed = new Set<PlanStep>();
+		for (const ref of refs) removed.add(this.#requireStep(ref));
+		if (removed.size === plan.steps.length) {
+			throw new Error("remove would delete every step — clear the plan instead (op: set, or /substeps clear)");
+		}
+		const removedIds = new Set([...removed].map((step) => step.id));
+		plan.steps = plan.steps.filter((step) => !removed.has(step));
+		for (const step of plan.steps) {
+			if (step.dependsOn) step.dependsOn = step.dependsOn.filter((id) => !removedIds.has(id));
+		}
+		this.#bump();
+		return plan;
+	}
+
+	/**
+	 * Reorder steps: `order` lists the current step refs in the new order
+	 * (a permutation of the existing steps — every step exactly once).
+	 * Ids travel with their step.
+	 */
+	reorder(order: Array<string | number>): Plan {
+		const plan = this.#requirePlan();
+		if (order.length !== plan.steps.length) {
+			throw new Error(`reorder needs exactly ${plan.steps.length} step refs (got ${order.length})`);
+		}
+		const ordered: PlanStep[] = [];
+		const seen = new Set<PlanStep>();
+		for (const ref of order) {
+			const step = this.#requireStep(ref);
+			if (seen.has(step)) throw new Error(`reorder lists step "${step.id}" more than once`);
+			seen.add(step);
+			ordered.push(step);
+		}
+		plan.steps = ordered;
+		this.#bump();
+		return plan;
+	}
+
+	/**
+	 * Edit one step in place. A done step keeps its status, attempts, and
+	 * result; editing a pending step resets it (the store-level reset flag
+	 * tells the caller to drop any cached result). Returns the target plus
+	 * whether the caller should reset the step's cached result.
+	 */
+	editStep(ref: string | number, patch: PlanStepPatch): EditStepOutcome {
+		const plan = this.#requirePlan();
+		const step = this.#requireStep(ref);
+		if (patch.title !== undefined) {
+			if (!patch.title || patch.title.trim().length === 0) throw new Error("Step title must not be empty");
+			step.title = patch.title.trim();
+		}
+		if (patch.task !== undefined) {
+			if (!patch.task || patch.task.trim().length === 0) throw new Error(`Step "${step.title}" needs a task`);
+			step.task = patch.task.trim();
+		}
+		if (patch.kind !== undefined) {
+			if (!(STEP_KINDS as readonly string[]).includes(patch.kind)) {
+				throw new Error(`Unknown step kind "${patch.kind}" (expected work | review | research)`);
+			}
+			step.kind = patch.kind;
+		}
+		if (patch.dependsOn !== undefined) {
+			const resolved: string[] = [];
+			for (const raw of patch.dependsOn) {
+				if (typeof raw !== "string") throw new Error(`Step "${step.title}" has a non-string dependsOn entry`);
+				const target = this.#byRef(plan.steps, raw);
+				if (!target) throw new Error(`Step "${step.title}" depends on unknown step "${raw}"`);
+				if (target.id === step.id) throw new Error(`Step "${step.title}" depends on itself`);
+				if (!resolved.includes(target.id)) resolved.push(target.id);
+			}
+			step.dependsOn = resolved;
+		}
+		if (patch.title === undefined && patch.task === undefined && patch.kind === undefined && patch.dependsOn === undefined) {
+			throw new Error("editStep needs at least one of title, task, dependsOn, or kind");
+		}
+		const resetResult = step.status !== "done";
+		this.#bump();
+		return { step, resetResult };
+	}
+
+	/** Drop the whole plan (the command persists the returned tombstone). */
+	clear(): PlanTombstone {
+		const previous = this.#plan;
+		this.#plan = undefined;
+		this.#counter = 0;
+		const now = Date.now();
+		return {
+			goal: "",
+			steps: [],
+			createdAt: previous?.createdAt ?? now,
+			updatedAt: now,
+			version: (previous?.version ?? 0) + 1,
+		};
+	}
+
+	/**
+	 * Adopt a persisted snapshot verbatim (session_start restore): ids,
+	 * statuses, attempts, dependsOn, kinds, and the version all survive —
+	 * no rebuild through setPlan().
+	 */
+	adopt(snapshot: Plan): void {
+		if (!snapshot || !Array.isArray(snapshot.steps) || snapshot.steps.length === 0) {
+			throw new Error("Cannot adopt a plan without steps");
+		}
+		this.#plan = JSON.parse(JSON.stringify(snapshot)) as Plan;
+		this.#counter = maxStepNumber(this.#plan.steps);
 	}
 
 	/** Resolve a step by id ("s2") or 1-based number (1). 0 maps to the first step. */
@@ -172,8 +350,51 @@ export class PlanStore {
 		return step;
 	}
 
+	#requirePlan(): Plan {
+		if (!this.#plan) throw new Error("No plan set. Use the substeps_plan tool first.");
+		return this.#plan;
+	}
+
+	/** Ref resolution against an explicit step list (new or existing steps). */
+	#byRef(steps: PlanStep[], raw: string): PlanStep | undefined {
+		const id = raw.trim().toLowerCase();
+		return steps.find((step) => step.id === id) ?? steps[Number.parseInt(id, 10) - 1];
+	}
+
+	/**
+	 * Resolve + validate the dependsOn refs of freshly built steps against
+	 * the full step list (existing steps for add, all steps for setPlan).
+	 * Absent dependsOn defaults to the plan predecessor of each new step.
+	 */
+	#resolveDependencies(built: PlanStep[], all: PlanStep[]): void {
+		for (const step of built) {
+			if (step.dependsOn === undefined) {
+				// Default: the step directly before it in the full order.
+				const index = all.indexOf(step);
+				step.dependsOn = index > 0 ? [all[index - 1].id] : [];
+				continue;
+			}
+			const resolved: string[] = [];
+			for (const raw of step.dependsOn) {
+				if (typeof raw !== "string") throw new Error(`Step "${step.title}" has a non-string dependsOn entry`);
+				const target = this.#byRef(all, raw);
+				if (!target) throw new Error(`Step "${step.title}" depends on unknown step "${raw}"`);
+				if (target.id === step.id) throw new Error(`Step "${step.title}" depends on itself`);
+				if (!resolved.includes(target.id)) resolved.push(target.id);
+			}
+			step.dependsOn = resolved;
+		}
+	}
+
 	#touch(): void {
 		if (this.#plan) this.#plan.updatedAt = Date.now();
+	}
+
+	#bump(): void {
+		const plan = this.#plan;
+		if (!plan) return;
+		plan.version = (plan.version ?? 0) + 1;
+		this.#touch();
 	}
 
 	toJSON(): Plan {
@@ -192,8 +413,23 @@ export class PlanStore {
 			(data as Plan).steps.length > 0
 		) {
 			store.#plan = data as Plan;
-			store.#counter = (data as Plan).steps.length;
+			store.#counter = maxStepNumber(store.#plan.steps);
 		}
 		return store;
 	}
+}
+
+function validateStepInput(step: PlanStepInput): void {
+	if (!step.title || step.title.trim().length === 0) throw new Error("Every step needs a title");
+	if (!step.task || step.task.trim().length === 0) throw new Error(`Step "${step.title}" needs a task`);
+}
+
+/** Highest numeric suffix among step ids ("s7" → 7); 0 when none parses. */
+function maxStepNumber(steps: PlanStep[]): number {
+	let max = 0;
+	for (const step of steps) {
+		const n = Number.parseInt(step.id.slice(1), 10);
+		if (Number.isFinite(n) && n > max) max = n;
+	}
+	return max;
 }
