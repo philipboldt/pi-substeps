@@ -12,9 +12,11 @@ import { resultsDir as configResultsDir, defaultResultsDir } from "../src/config
 import { defaultResultsDir as recordsResultsDir } from "../src/child/records.ts";
 import {
 	RESULT_ACTIVITY_LIMIT,
+	extractReportSection,
 	listResultFiles,
 	pruneResults,
 	readResultPage,
+	readResultReport,
 	resultFilePath,
 	sanitizeSessionId,
 	writeResultArtifact,
@@ -211,5 +213,34 @@ describe("pruneResults", () => {
 
 	it("missing results dir prunes to nothing", () => {
 		expect(pruneResults(join(tempDir("substeps-results-"), "nope"))).toEqual([]);
+	});
+});
+describe("extractReportSection / readResultReport", () => {
+	it("extracts the report body between the Report and Activity sections", () => {
+		expect(extractReportSection("no sections here")).toBe("");
+		const dir = tempDir("substeps-report-");
+		write({ resultsDir: dir, sessionId: "sess", stepId: "s1", attempt: 1, text: "The report.\n\nWith a tail." });
+		const report = readResultReport(dir, "sess", "s1");
+		expect(report.report).toBe("The report.\n\nWith a tail.");
+		expect(report.stepId).toBe("s1");
+		expect(report.attempt).toBe(1);
+	});
+
+	it("stops at the Error section when present", () => {
+		const dir = tempDir("substeps-report-");
+		write({ resultsDir: dir, sessionId: "sess", stepId: "s1", attempt: 2, text: "Partial output.", error: "boom" });
+		expect(readResultReport(dir, "sess", "s1").report).toBe("Partial output.");
+	});
+
+	it("returns empty for an artifact without a report section", () => {
+		const dir = tempDir("substeps-report-");
+		mkdirSync(join(dir, "sess"), { recursive: true });
+		writeFileSync(resultFilePath(dir, "sess", "s1", 1), "# Substeps step result: s1 — x\n\n## Task\n\nt\n");
+		expect(readResultReport(dir, "sess", "s1").report).toBe("");
+	});
+
+	it("throws when the step has no stored artifact", () => {
+		const dir = tempDir("substeps-report-");
+		expect(() => readResultReport(dir, "sess", "s9")).toThrow(/No stored result/);
 	});
 });

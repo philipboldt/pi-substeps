@@ -61,6 +61,27 @@ describe("substeps_plan tool", () => {
 		expect(plan.getPlan()!.steps.map((s) => s.title)).toEqual(["B", "C"]);
 	});
 
+	it("stores explicit dependsOn and defaults the rest to the previous step", async () => {
+		const { tools, plan } = makeTools();
+		const { ctx } = fakeCtx();
+		await tools.get("substeps_plan")!.definition.execute(
+			"tc1",
+			{
+				goal: "Ship it",
+				steps: [
+					{ title: "Scout", task: "Map code" },
+					{ title: "Build", task: "Build it" },
+					{ title: "Review", task: "Review it", dependsOn: ["s1"] },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		expect(plan.getPlan()!.steps.map((s) => s.dependsOn)).toEqual([[], ["s1"], ["s1"]]);
+	});
+
 	it("status reflects the stored plan", async () => {
 		const { tools } = makeTools();
 		const { ctx } = fakeCtx();

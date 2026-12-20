@@ -14,6 +14,12 @@ export interface PlanStep {
 	task: string;
 	status: StepStatus;
 	attempts: number;
+	/**
+	 * Resolved step ids this step depends on (normalized at setPlan time).
+	 * Absent on legacy plans restored from old entries: effectiveDependencies()
+	 * then falls back to the previous step.
+	 */
+	dependsOn?: string[];
 }
 
 export interface Plan {
@@ -26,6 +32,11 @@ export interface Plan {
 export interface PlanStepInput {
 	title: string;
 	task: string;
+	/**
+	 * Step refs ("s1" or 1-based numbers) this step depends on; the automatic
+	 * context handoff collects their reports. Default: the previous step.
+	 */
+	dependsOn?: string[];
 }
 
 export class PlanStore {
@@ -45,15 +56,40 @@ export class PlanStore {
 			if (!step.task || step.task.trim().length === 0) throw new Error(`Step "${step.title}" needs a task`);
 		}
 		this.#counter = 0;
+		const built: PlanStep[] = steps.map((step) => ({
+			id: `s${++this.#counter}`,
+			title: step.title.trim(),
+			task: step.task.trim(),
+			status: "pending" as StepStatus,
+			attempts: 0,
+			...(step.dependsOn !== undefined ? { dependsOn: [...step.dependsOn] } : {}),
+		}));
+
+		// Resolve dependency refs against the fresh plan; absent dependsOn
+		// defaults to the previous step (first step: none).
+		const byRef = (raw: string): PlanStep | undefined => {
+			const id = raw.trim().toLowerCase();
+			return built.find((step) => step.id === id) ?? built[Number.parseInt(id, 10) - 1];
+		};
+		built.forEach((step, index) => {
+			if (step.dependsOn === undefined) {
+				step.dependsOn = index > 0 ? [built[index - 1].id] : [];
+				return;
+			}
+			const resolved: string[] = [];
+			for (const raw of step.dependsOn) {
+				if (typeof raw !== "string") throw new Error(`Step "${step.title}" has a non-string dependsOn entry`);
+				const target = byRef(raw);
+				if (!target) throw new Error(`Step "${step.title}" depends on unknown step "${raw}"`);
+				if (target.id === step.id) throw new Error(`Step "${step.title}" depends on itself`);
+				if (!resolved.includes(target.id)) resolved.push(target.id);
+			}
+			step.dependsOn = resolved;
+		});
+
 		this.#plan = {
 			goal: goal.trim(),
-			steps: steps.map((step) => ({
-				id: `s${++this.#counter}`,
-				title: step.title.trim(),
-				task: step.task.trim(),
-				status: "pending" as StepStatus,
-				attempts: 0,
-			})),
+			steps: built,
 			createdAt: Date.now(),
 			updatedAt: Date.now(),
 		};
@@ -102,6 +138,20 @@ export class PlanStore {
 			if (step.status === "running") step.status = "pending";
 		}
 		this.#touch();
+	}
+
+	/**
+	 * Dependencies used for the automatic context handoff: the explicit
+	 * dependsOn list, else (legacy plans without the field) the previous step.
+	 */
+	effectiveDependencies(ref: string | number): string[] {
+		const plan = this.#plan;
+		if (!plan) return [];
+		const step = this.step(ref);
+		if (!step) return [];
+		if (step.dependsOn) return [...step.dependsOn];
+		const index = plan.steps.indexOf(step);
+		return index > 0 ? [plan.steps[index - 1].id] : [];
 	}
 
 	nextPending(): PlanStep | undefined {

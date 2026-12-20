@@ -208,6 +208,41 @@ export function readResultPage(resultsDir: string, sessionId: string, stepId: st
 	};
 }
 
+export interface ResultReport {
+	stepId: string;
+	attempt: number;
+	path: string;
+	/** The report text between "## Report" and the next section (trimmed). */
+	report: string;
+}
+
+/**
+ * Extract the report body from an artifact's Markdown: everything between the
+ * "## Report" heading and the next "## …" section, trimmed. "" when the
+ * artifact has no report section.
+ */
+export function extractReportSection(artifact: string): string {
+	const marker = "\n## Report\n\n";
+	const start = artifact.indexOf(marker);
+	if (start === -1) return "";
+	let body = artifact.slice(start + marker.length);
+	for (const next of ["\n## Error\n", "\n## Activity log\n"]) {
+		const cut = body.indexOf(next);
+		if (cut !== -1) body = body.slice(0, cut);
+	}
+	return body.trim();
+}
+
+/**
+ * Read one stored step report back (full file, report section only). Used by
+ * the automatic context handoff; throws when the step has no stored artifact.
+ */
+export function readResultReport(resultsDir: string, sessionId: string, stepId: string, attempt?: number): ResultReport {
+	const file = resolveResultFile(resultsDir, sessionId, stepId, attempt);
+	const artifact = readFileSync(file.path, "utf8");
+	return { stepId: file.stepId, attempt: file.attempt, path: file.path, report: extractReportSection(artifact) };
+}
+
 /**
  * Prune aged result artifacts: delete <resultsDir>/<sessionId>/*.md files
  * older than maxAgeMs (default 7 days) and any session dirs left empty.

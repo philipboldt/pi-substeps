@@ -6,6 +6,7 @@
  */
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { HandoffMode } from "../prompt.ts";
 
 /** Minimal event shape the engine cares about; real events are richer. */
 export interface ChildEvent {
@@ -32,6 +33,8 @@ export interface CreateChildOptions {
 	tools?: string[];
 	/** Tool names to disable, e.g. our own substeps tools to avoid recursion. */
 	excludeTools?: string[];
+	/** Which prior step reports the step prompt carries (informational for factories). */
+	handoff?: HandoffMode;
 }
 
 export type ChildFactory = (options: CreateChildOptions) => Promise<ChildHandle>;

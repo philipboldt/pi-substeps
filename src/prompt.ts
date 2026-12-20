@@ -1,6 +1,25 @@
 /**
- * Prompt template handed to the child for a single step.
+ * Prompt template handed to the child for a single step, plus the automatic
+ * context handoff: prior step reports are collected by the engine and passed
+ * in as `previousResults`, and literal {previous} / {steps.sN} placeholders in
+ * task text are expanded before the spawn (subagents-ex convention).
  */
+
+/** Which earlier step reports the child prompt includes automatically. */
+export type HandoffMode = "all" | "deps" | "none";
+
+/** One prior step report handed to the child prompt. */
+export interface HandoffSection {
+	stepId: string;
+	stepTitle: string;
+	/** Report text (possibly truncated to the per-step share of the cap). */
+	text: string;
+	/** True when text was truncated to fit the handoff cap. */
+	truncated?: boolean;
+}
+
+/** Total character budget of the handoff section (~12k, per PLAN.md 1.2). */
+export const HANDOFF_TOTAL_CAP = 12_000;
 
 export interface StepPrompt {
 	goal: string;
@@ -12,6 +31,8 @@ export interface StepPrompt {
 	planOverview: string;
 	/** Optional extra context from the parent (e.g. review notes from previous steps). */
 	parentContext?: string;
+	/** Reports of the steps this step depends on (automatic handoff). */
+	previousResults?: HandoffSection[];
 }
 
 export function buildStepPrompt(prompt: StepPrompt): string {
@@ -33,6 +54,17 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 		parts.push("", "## Context from the orchestrator", prompt.parentContext.trim());
 	}
 
+	const sections = (prompt.previousResults ?? []).filter((section) => section.text.trim().length > 0);
+	if (sections.length > 0) {
+		parts.push("", "## Results of previous steps");
+		for (const section of sections) {
+			parts.push("", `### ${section.stepId} — ${section.stepTitle}`, "", section.text.trim());
+			if (section.truncated) {
+				parts.push("", `_(truncated — full report: substeps_result { step: "${section.stepId}" })_`);
+			}
+		}
+	}
+
 	parts.push("", "## Plan status", prompt.planOverview);
 
 	parts.push(
@@ -50,4 +82,25 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 
 export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string }>): string {
 	return steps.map((step) => `- [${step.status}] ${step.id}: ${step.title}`).join("\n");
+}
+
+/** Literal placeholders in task text: {previous} and {steps.sN} / {steps.N}. */
+const PLACEHOLDER_RE = /\{previous\}|\{steps\.(s?\d+)\}/g;
+
+/** Quick check whether a template contains any known placeholder at all. */
+export function hasTaskPlaceholder(template: string): boolean {
+	return /\{previous\}|\{steps\.(s?\d+)\}/.test(template);
+}
+
+/**
+ * One-pass literal placeholder substitution (subagents-ex expandTask pattern):
+ * `{previous}` resolves with ref "previous", `{steps.sN}`/`{steps.N}` with the
+ * raw ref ("sN"/"N"). Inserted content is never re-expanded. The resolver
+ * throws when a referenced step has no result yet.
+ */
+export function expandTaskPlaceholders(template: string, resolve: (ref: string) => string): string {
+	if (!hasTaskPlaceholder(template)) return template;
+	return template.replace(PLACEHOLDER_RE, (match, n: string | undefined) =>
+		resolve(match === "{previous}" ? "previous" : String(n)),
+	);
 }

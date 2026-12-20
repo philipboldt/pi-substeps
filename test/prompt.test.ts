@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { buildPlanOverview, buildStepPrompt, type StepPrompt } from "../src/prompt.ts";
+import {
+	buildPlanOverview,
+	buildStepPrompt,
+	expandTaskPlaceholders,
+	hasTaskPlaceholder,
+	type StepPrompt,
+} from "../src/prompt.ts";
 
 function basePrompt(overrides: Partial<StepPrompt> = {}): StepPrompt {
 	return {
@@ -51,5 +57,123 @@ describe("buildStepPrompt / buildPlanOverview", () => {
 
 	it("builds empty overview for no steps", () => {
 		expect(buildPlanOverview([])).toBe("");
+	});
+});
+describe("handoff section (Results of previous steps)", () => {
+	it("includes one section per previous report, in order", () => {
+		const prompt = buildStepPrompt(
+			basePrompt({
+				stepNumber: 3,
+				stepCount: 3,
+				previousResults: [
+					{ stepId: "s1", stepTitle: "Step one", text: "Report A." },
+					{ stepId: "s2", stepTitle: "Step two", text: "Report B." },
+				],
+			}),
+		);
+		expect(prompt).toContain(
+			["## Results of previous steps", "", "### s1 — Step one", "", "Report A.", "", "### s2 — Step two", "", "Report B."].join("\n"),
+		);
+	});
+
+	it("omits the section when there are no previous results", () => {
+		expect(buildStepPrompt(basePrompt())).not.toContain("Results of previous steps");
+		expect(buildStepPrompt(basePrompt({ previousResults: [] }))).not.toContain("Results of previous steps");
+		expect(buildStepPrompt(basePrompt({ previousResults: [{ stepId: "s1", stepTitle: "A", text: "   " }] }))).not.toContain(
+			"Results of previous steps",
+		);
+	});
+
+	it("marks truncated sections with the full-report hint", () => {
+		const prompt = buildStepPrompt(
+			basePrompt({ previousResults: [{ stepId: "s1", stepTitle: "A", text: "Long…", truncated: true }] }),
+		);
+		expect(prompt).toContain('_(truncated — full report: substeps_result { step: "s1" })_');
+	});
+
+	it("places the section between the orchestrator context and the plan status", () => {
+		const prompt = buildStepPrompt(
+			basePrompt({
+				stepTask: "The task",
+				parentContext: "Parent notes",
+				previousResults: [{ stepId: "s1", stepTitle: "A", text: "Report A." }],
+			}),
+		);
+		const task = prompt.indexOf("The task");
+		const handoff = prompt.indexOf("## Results of previous steps");
+		const context = prompt.indexOf("## Context from the orchestrator");
+		const status = prompt.indexOf("## Plan status");
+		expect(task).toBeLessThan(context);
+		expect(context).toBeLessThan(handoff);
+		expect(handoff).toBeLessThan(status);
+	});
+
+	it("deterministic snapshot of a handoff prompt", () => {
+		const prompt = buildStepPrompt(
+			basePrompt({
+				stepNumber: 2,
+				stepCount: 2,
+				stepTitle: "Review",
+				stepTask: "Review the diff.",
+				planOverview: "- [done] s1: Build\n- [running] s2: Review",
+				previousResults: [{ stepId: "s1", stepTitle: "Build", text: "Built everything." }],
+			}),
+		);
+		expect(prompt).toBe(
+			[
+				"# Subagent step 2/2",
+				"",
+				"You are a subagent executing exactly one step of a larger plan. You have a clean context:",
+				"everything you need is in this message. Work autonomously until the step is complete,",
+				"then finish. Your final message is read by the orchestrating agent, not the user.",
+				"",
+				"## Overall goal",
+				"g",
+				"",
+				"## Your step: Review",
+				"Review the diff.",
+				"",
+				"## Results of previous steps",
+				"",
+				"### s1 — Build",
+				"",
+				"Built everything.",
+				"",
+				"## Plan status",
+				"- [done] s1: Build",
+				"- [running] s2: Review",
+				"",
+				"## Reporting",
+				"When done, end with a concise report:",
+				"- What you did and what the outcome was",
+				"- Files created/changed (paths)",
+				"- Commands/tests run and their results",
+				"- Open questions or issues the orchestrator should know about",
+			].join("\n"),
+		);
+	});
+});
+
+describe("expandTaskPlaceholders", () => {
+	it("replaces {previous} and {steps.sN}/{steps.N}", () => {
+		const resolved: string[] = [];
+		const out = expandTaskPlaceholders("Use {previous} and {steps.s2} and {steps.1}.", (ref) => {
+			resolved.push(ref);
+			return `<${ref}>`;
+		});
+		expect(out).toBe("Use <previous> and <s2> and <1>.");
+		expect(resolved).toEqual(["previous", "s2", "1"]);
+	});
+
+	it("returns templates without placeholders untouched", () => {
+		expect(expandTaskPlaceholders("Plain task.", () => "x")).toBe("Plain task.");
+		expect(hasTaskPlaceholder("{stuff}")).toBe(false);
+		expect(hasTaskPlaceholder("{previous}")).toBe(true);
+		expect(hasTaskPlaceholder("{steps.s1}")).toBe(true);
+	});
+
+	it("never re-expands inserted content", () => {
+		const out = expandTaskPlaceholders("A {previous} B", () => "text with {steps.s1} inside");
+		expect(out).toBe("A text with {steps.s1} inside B");
 	});
 });

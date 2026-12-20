@@ -11,8 +11,15 @@
 
 import type { ChildEvent, ChildFactory } from "./child/types.ts";
 import { sdkChildFactory } from "./child/sdk.ts";
-import { buildPlanOverview, buildStepPrompt } from "./prompt.ts";
-import { writeResultArtifact } from "./results.ts";
+import {
+	HANDOFF_TOTAL_CAP,
+	buildPlanOverview,
+	buildStepPrompt,
+	expandTaskPlaceholders,
+	type HandoffMode,
+	type HandoffSection,
+} from "./prompt.ts";
+import { readResultReport, writeResultArtifact } from "./results.ts";
 import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
 import { PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
 
@@ -70,6 +77,8 @@ export interface RunStepOptions {
 	cwd?: string;
 	/** Mirror child events as one-line strings (e.g. a watch window log). */
 	eventSink?: (line: string) => void;
+	/** Per-run handoff mode override; default: the engine's handoffMode ("deps"). */
+	handoff?: HandoffMode;
 }
 
 export interface StepEngineDeps {
@@ -87,6 +96,12 @@ export interface StepEngineDeps {
 	resultsDir?: string;
 	/** Session id for the results/<sessionId> dir; default "current". */
 	getSessionId?: () => string | undefined;
+	/**
+	 * Which prior step reports the child prompt includes automatically:
+	 * "deps" (default: only the step's dependsOn), "all" (every settled step
+	 * before this one), or "none". Per-run override: RunStepOptions.handoff.
+	 */
+	handoffMode?: HandoffMode;
 }
 
 export class StepEngine {
@@ -95,6 +110,8 @@ export class StepEngine {
 	#active: RunHandle | undefined;
 	#activeChild: import("./child/types.ts").ChildHandle | undefined;
 	#last: RunHandle | undefined;
+	/** Settled step reports by step id (in-memory fallback when no artifacts). */
+	#results = new Map<string, string>();
 	#listeners = new Set<(handle: RunHandle) => void>();
 	#eventListeners = new Set<(handle: RunHandle, event: ChildEvent) => void>();
 
@@ -149,7 +166,12 @@ export class StepEngine {
 		if (!step) throw new Error(`Unknown step "${ref}". Use substeps_status to list steps.`);
 
 		const index = plan.stepIndex(step.id);
-		const task = options.task?.trim() || step.task;
+		const handoffMode = options.handoff ?? this.#deps.handoffMode ?? "deps";
+		const rawTask = options.task?.trim() || step.task;
+		// Literal placeholders ({previous}, {steps.sN}) expand before the spawn;
+		// a reference without a result yet fails the run with a clear error.
+		const task = expandTaskPlaceholders(rawTask, (ref) => this.#resolvePlaceholder(step, ref));
+		const previousResults = this.#collectHandoff(step, handoffMode);
 
 		const handle: RunHandle = {
 			stepId: step.id,
@@ -190,6 +212,7 @@ export class StepEngine {
 				model: this.#deps.model,
 				thinkingLevel: this.#deps.thinkingLevel,
 				tools: options.tools,
+				handoff: handoffMode,
 			});
 			this.#activeChild = child;
 
@@ -216,6 +239,7 @@ export class StepEngine {
 				stepCount: storePlan.steps.length,
 				planOverview: buildPlanOverview(storePlan.steps),
 				parentContext: options.context,
+				previousResults,
 			});
 
 			this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);
@@ -266,6 +290,7 @@ export class StepEngine {
 		handle.endedAt = Date.now();
 		this.#emit();
 		const artifactPath = this.#writeArtifact(handle);
+		this.#results.set(handle.stepId, handle.finalText ?? "");
 		return {
 			stepId: handle.stepId,
 			stepTitle: handle.stepTitle,
@@ -280,8 +305,7 @@ export class StepEngine {
 	}
 
 	/** Persist the settled step as a durable result artifact (best-effort). */
-	#writeArtifact(handle: RunHandle): string | undefined {
-		const resultsDir = this.#deps.resultsDir;
+	#writeArtifact(handle: RunHandle): string | undefined {		const resultsDir = this.#deps.resultsDir;
 		if (!resultsDir) return undefined;
 		const attempt = this.#deps.plan.step(handle.stepId)?.attempts ?? 1;
 		return writeResultArtifact({
@@ -304,6 +328,76 @@ export class StepEngine {
 	#addActivity(handle: RunHandle, kind: StepActivity["kind"], label: string): void {
 		handle.activities.push({ at: Date.now(), kind, label });
 		this.#emit();
+	}
+
+	/**
+	 * Resolve one step's report for the handoff/placeholders: the durable
+	 * artifact first (survives session reloads), the in-memory settled map as
+	 * fallback (no resultsDir configured, or artifact missing/empty).
+	 */
+	#stepReport(stepId: string): string | undefined {
+		const resultsDir = this.#deps.resultsDir;
+		if (resultsDir) {
+			try {
+				const stored = readResultReport(resultsDir, this.#deps.getSessionId?.() ?? "current", stepId);
+				if (stored.report.trim().length > 0) return stored.report;
+			} catch {
+				/* no artifact (yet) — fall back to the in-memory map */
+			}
+		}
+		return this.#results.get(stepId);
+	}
+
+	/** Resolve one literal task placeholder against prior step reports. */
+	#resolvePlaceholder(step: PlanStep, ref: string): string {
+		const storePlan = this.#deps.plan.getPlan();
+		if (ref === "previous") {
+			// {previous} = the direct plan predecessor's report; empty when the
+			// step has none (subagents-ex: chain reference unavailable → "").
+			const index = storePlan ? storePlan.steps.findIndex((s) => s.id === step.id) : -1;
+			if (index <= 0) return "";
+			return this.#stepReport(storePlan!.steps[index - 1].id) ?? "";
+		}
+		const target = this.#deps.plan.step(ref);
+		const text = target ? this.#stepReport(target.id) : undefined;
+		if (!target || text == null) {
+			throw new Error(
+				`Task placeholder "{steps.${ref}}" references step ${target?.id ?? ref} without a result yet. Run that step first or remove the placeholder.`,
+			);
+		}
+		return text;
+	}
+
+	/**
+	 * Collect the reports the "Results of previous steps" section carries:
+	 * "deps" = the step's dependsOn, "all" = every settled step before it.
+	 * Each report is truncated to its share of HANDOFF_TOTAL_CAP.
+	 */
+	#collectHandoff(step: PlanStep, mode: HandoffMode): HandoffSection[] {
+		if (mode === "none") return [];
+		const storePlan = this.#deps.plan.getPlan();
+		if (!storePlan) return [];
+		const index = storePlan.steps.findIndex((s) => s.id === step.id);
+		const ids =
+			mode === "all"
+				? storePlan.steps.slice(0, index).filter((s) => s.status === "done" || s.status === "error").map((s) => s.id)
+				: this.#deps.plan.effectiveDependencies(step.id).filter((id) => id !== step.id);
+		const sections: HandoffSection[] = [];
+		for (const id of ids) {
+			const text = this.#stepReport(id);
+			if (!text || text.trim().length === 0) continue;
+			const dep = storePlan.steps.find((s) => s.id === id);
+			sections.push({ stepId: id, stepTitle: dep?.title ?? id, text: text.trim() });
+		}
+		if (sections.length === 0) return [];
+		const perStepCap = Math.max(1, Math.floor(HANDOFF_TOTAL_CAP / sections.length));
+		for (const section of sections) {
+			if (section.text.length > perStepCap) {
+				section.text = section.text.slice(0, perStepCap);
+				section.truncated = true;
+			}
+		}
+		return sections;
 	}
 
 	#recordActivity(handle: RunHandle, event: ChildEvent): void {

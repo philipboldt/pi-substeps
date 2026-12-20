@@ -1,7 +1,11 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { ChildEvent, ChildFactory, ChildHandle } from "../src/child/types.ts";
 import { StepEngine } from "../src/engine.ts";
 import { PlanStore } from "../src/plan.ts";
+import { HANDOFF_TOTAL_CAP } from "../src/prompt.ts";
 
 /** Fake child: records prompts, emits scripted events, returns canned text. */
 class FakeChild implements ChildHandle {
@@ -305,5 +309,167 @@ describe("StepEngine.onEvent", () => {
 		engine.onEvent((_handle, event) => seen.push(event.type));
 		await engine.runStep(1);
 		expect(seen).toEqual(["tool_execution_start", "agent_settled"]);
+	});
+});
+
+describe("automatic context handoff", () => {
+	function makeHandoffEngine(
+		opts: {
+			steps?: Array<{ title: string; task: string; dependsOn?: string[] }>;
+			resultsDir?: string;
+			handoffMode?: "all" | "deps" | "none";
+			childText?: (index: number) => string;
+		} = {},
+	) {
+		const plan = new PlanStore();
+		plan.setPlan(
+			"Goal",
+			opts.steps ?? [
+				{ title: "Step one", task: "Do the first thing" },
+				{ title: "Step two", task: "Do the second thing" },
+			],
+		);
+		const children: FakeChild[] = [];
+		const createChild: ChildFactory = async () => {
+			const child = new FakeChild();
+			child.text = opts.childText ? opts.childText(children.length) : `Report number ${children.length + 1}.`;
+			children.push(child);
+			return child;
+		};
+		const engine = new StepEngine({
+			plan,
+			createChild,
+			...(opts.resultsDir ? { resultsDir: opts.resultsDir } : {}),
+			...(opts.handoffMode ? { handoffMode: opts.handoffMode } : {}),
+		});
+		return { engine, plan, children };
+	}
+
+	it("s2's prompt carries s1's report by default (deps mode)", async () => {
+		const { engine, children } = makeHandoffEngine();
+		await engine.runStep(1);
+		await engine.runStep(2);
+
+		expect(children[0].prompts[0]).not.toContain("Results of previous steps");
+		const prompt = children[1].prompts[0];
+		expect(prompt).toContain("## Results of previous steps");
+		expect(prompt).toContain("### s1 — Step one");
+		expect(prompt).toContain("Report number 1.");
+	});
+
+	it("handoffMode none omits the section", async () => {
+		const { engine, children } = makeHandoffEngine({ handoffMode: "none" });
+		await engine.runStep(1);
+		await engine.runStep(2);
+		expect(children[1].prompts[0]).not.toContain("Results of previous steps");
+	});
+
+	it("per-run handoff override beats the engine default", async () => {
+		const { engine, children } = makeHandoffEngine();
+		await engine.runStep(1);
+		await engine.runStep(2, { handoff: "none" });
+		expect(children[1].prompts[0]).not.toContain("Results of previous steps");
+	});
+
+	it("all mode includes every settled earlier step", async () => {
+		const { engine, children } = makeHandoffEngine({
+			steps: [
+				{ title: "A", task: "a" },
+				{ title: "B", task: "b" },
+				{ title: "C", task: "c" },
+			],
+		});
+		await engine.runStep(1);
+		await engine.runStep(2);
+		await engine.runStep(3, { handoff: "all" });
+
+		const prompt = children[2].prompts[0];
+		expect(prompt).toContain("Report number 1.");
+		expect(prompt).toContain("Report number 2.");
+	});
+
+	it("deps mode honors explicit dependsOn (skips non-deps)", async () => {
+		const { engine, children } = makeHandoffEngine({
+			steps: [
+				{ title: "A", task: "a" },
+				{ title: "B", task: "b" },
+				{ title: "C", task: "c", dependsOn: ["s1"] },
+			],
+		});
+		await engine.runStep(1);
+		await engine.runStep(2);
+		await engine.runStep(3);
+
+		const prompt = children[2].prompts[0];
+		expect(prompt).toContain("Report number 1.");
+		expect(prompt).not.toContain("Report number 2.");
+	});
+
+	it("expands {previous} and {steps.sN} placeholders before the spawn", async () => {
+		const { engine, children, plan } = makeHandoffEngine({
+			steps: [
+				{ title: "Build", task: "Build it" },
+				{ title: "Review", task: "Review with {previous} and {steps.s1} inline." },
+			],
+		});
+		await engine.runStep(1);
+		await engine.runStep(2);
+
+		const prompt = children[1].prompts[0];
+		expect(prompt).toContain("Review with Report number 1. and Report number 1. inline.");
+		expect(prompt).not.toContain("{previous}");
+		expect(prompt).not.toContain("{steps.s1}");
+		expect(plan.step("s2")).toBeDefined();
+	});
+
+	it("a placeholder without a result yet fails with a clear error (before markRunning)", async () => {
+		const { engine, children, plan } = makeHandoffEngine({
+			steps: [
+				{ title: "Build", task: "Build it" },
+				{ title: "Review", task: "Review with {steps.s1}." },
+			],
+		});
+		await expect(engine.runStep(2)).rejects.toThrow(/without a result yet/);
+		expect(children.length).toBe(0);
+		expect(plan.step("s2")!.status).toBe("pending");
+	});
+
+	it("reads reports from stored artifacts (fresh engine, no in-memory state)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "substeps-handoff-"));
+		const { engine: first, children } = makeHandoffEngine({ resultsDir: dir });
+		await first.runStep(1);
+		expect(children[0].text.length > 0).toBe(true);
+
+		// Simulate a session reload: a brand-new engine over the same plan store
+		// and results dir must still hand off s1's report (read from disk).
+		const plan = first.plan;
+		const secondChildren: FakeChild[] = [];
+		const second = new StepEngine({
+			plan,
+			resultsDir: dir,
+			getSessionId: () => "current",
+			createChild: async () => {
+				const child = new FakeChild();
+				child.text = "Second report.";
+				secondChildren.push(child);
+				return child;
+			},
+		});
+		await second.runStep(2);
+		expect(secondChildren[0].prompts[0]).toContain("## Results of previous steps");
+		expect(secondChildren[0].prompts[0]).toContain("Report number 1.");
+	});
+
+	it("truncates long reports per step to the handoff cap", async () => {
+		const long = "L".repeat(20_000);
+		const { engine, children } = makeHandoffEngine({ childText: (index) => (index === 0 ? long : "Short.") });
+		await engine.runStep(1);
+		await engine.runStep(2);
+
+		const prompt = children[1].prompts[0];
+		// One section → per-step cap = HANDOFF_TOTAL_CAP chars.
+		expect(prompt).toContain("truncated — full report: substeps_result");
+		expect(prompt).toContain("L".repeat(HANDOFF_TOTAL_CAP));
+		expect(prompt).not.toContain("L".repeat(HANDOFF_TOTAL_CAP + 1));
 	});
 });

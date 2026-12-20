@@ -21,6 +21,7 @@ import type { ChildFactory } from "./child/types.ts";
 import { childBackend, type ChildBackend, resultsDir, runsDir } from "./config.ts";
 import { StepEngine } from "./engine.ts";
 import { PlanStore, type Plan } from "./plan.ts";
+import type { HandoffMode } from "./prompt.ts";
 import { pruneResults } from "./results.ts";
 import { createSubstepsPlanTool } from "./tools/plan.ts";
 import { createSubstepsResultTool } from "./tools/result.ts";
@@ -63,6 +64,8 @@ export interface SubstepsExtensionOptions {
 	resultsDir?: string;
 	/** Session id for the results/<sessionId> dir (tests); default: captured at session_start. */
 	sessionId?: string;
+	/** Default handoff mode for step prompts (tests); default "deps". */
+	handoffMode?: HandoffMode;
 }
 
 export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExtensionOptions = {}): void {
@@ -76,6 +79,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 		createChild: options.createChild ?? resolveChildFactory(),
 		resultsDir: resolvedResultsDir,
 		getSessionId,
+		handoffMode: options.handoffMode,
 		onPlanChanged: (store) => {
 			try {
 				pi.appendEntry(PLAN_ENTRY_TYPE, store.toJSON());
@@ -173,8 +177,12 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 				if (entry.type === "custom" && entry.customType === PLAN_ENTRY_TYPE) {
 					const restored = PlanStore.restore(entry.data);
 					if (restored.getPlan()) {
-						// Merge the restored store into the live one: replace contents.
-						plan.setPlan(restored.getPlan()!.goal, restored.getPlan()!.steps.map((s) => ({ title: s.title, task: s.task })));
+						// Merge the restored store into the live one: replace contents
+						// (carrying dependsOn so the automatic handoff survives reloads).
+						plan.setPlan(
+							restored.getPlan()!.goal,
+							restored.getPlan()!.steps.map((s) => ({ title: s.title, task: s.task, ...(s.dependsOn ? { dependsOn: s.dependsOn } : {}) })),
+						);
 						for (const step of restored.getPlan()!.steps) {
 							plan.markStatus(step.id, step.status);
 						}

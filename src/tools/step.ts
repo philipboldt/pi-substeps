@@ -38,7 +38,12 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			step: Type.Union([Type.Number(), Type.String()], { description: "Step id (s1, s2, ...) or number (1-based index)" }),
 			task: Type.Optional(Type.String({ description: "Override the step's task text" })),
 			context: Type.Optional(Type.String({ description: "Extra context for the subagent (decisions, review notes, file hints)" })),
-			watch: Type.Optional(
+			handoff: Type.Optional(
+				Type.Union(
+					[Type.Literal("all"), Type.Literal("deps"), Type.Literal("none")],
+					{ description: "Which earlier step reports the prompt carries automatically: 'deps' (the step's dependsOn; default), 'all' (every settled step before this one), 'none'." },
+				),
+			),			watch: Type.Optional(
 				Type.Union(
 					[Type.Literal("auto"), Type.Literal("overlay"), Type.Boolean(), Type.String()],
 					{ description: "In-TUI visibility during the step: 'auto' (live trace inline in the chat window, none in RPC), 'overlay' (in-TUI live overlay), false (compact status only). Default 'auto'. Never opens an external terminal window. String forms like 'false'/'true' are coerced." },
@@ -120,6 +125,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					context: params.context,
 					signal,
 					cwd: ctx.cwd,
+					...(params.handoff ? { handoff: params.handoff } : {}),
 				});
 			} finally {
 				if (tick) clearInterval(tick);

@@ -105,3 +105,70 @@ describe("PlanStore", () => {
 		expect(PlanStore.restore({ goal: "g", steps: [] }).getPlan()).toBeUndefined();
 	});
 });
+describe("dependsOn / effectiveDependencies", () => {
+	it("defaults dependsOn to the previous step (first step: none)", () => {
+		const store = makeStore();
+		const steps = store.getPlan()!.steps;
+		expect(steps[0].dependsOn).toEqual([]);
+		expect(steps[1].dependsOn).toEqual(["s1"]);
+		expect(steps[2].dependsOn).toEqual(["s2"]);
+	});
+
+	it("resolves explicit refs (ids and 1-based numbers) and dedupes", () => {
+		const store = new PlanStore();
+		store.setPlan("g", [
+			{ title: "a", task: "a" },
+			{ title: "b", task: "b" },
+			{ title: "c", task: "c", dependsOn: ["1", "s2", "s1"] },
+		]);
+		expect(store.step("s3")!.dependsOn).toEqual(["s1", "s2"]);
+	});
+
+	it("keeps an explicit empty list (no default to previous)", () => {
+		const store = new PlanStore();
+		store.setPlan("g", [
+			{ title: "a", task: "a" },
+			{ title: "b", task: "b", dependsOn: [] },
+		]);
+		expect(store.step("s2")!.dependsOn).toEqual([]);
+		expect(store.effectiveDependencies("s2")).toEqual([]);
+	});
+
+	it("rejects unknown and self references", () => {
+		const store = new PlanStore();
+		expect(() =>
+			store.setPlan("g", [
+				{ title: "a", task: "a" },
+				{ title: "b", task: "b", dependsOn: ["s9"] },
+			]),
+		).toThrow(/unknown step "s9"/);
+		expect(() =>
+			store.setPlan("g", [
+				{ title: "a", task: "a" },
+				{ title: "b", task: "b", dependsOn: ["2"] },
+			]),
+		).toThrow(/depends on itself/);
+	});
+
+	it("effectiveDependencies falls back to the previous step for legacy plans", () => {
+		// Legacy persistence: no dependsOn field at all.
+		const store = PlanStore.restore({
+			goal: "g",
+			steps: [
+				{ id: "s1", title: "a", task: "a", status: "done", attempts: 1 },
+				{ id: "s2", title: "b", task: "b", status: "pending", attempts: 0 },
+			],
+			createdAt: 1,
+			updatedAt: 1,
+		});
+		expect(store.effectiveDependencies("s1")).toEqual([]);
+		expect(store.effectiveDependencies("s2")).toEqual(["s1"]);
+		expect(store.effectiveDependencies("nope")).toEqual([]);
+	});
+
+	it("serializes and restores dependsOn", () => {
+		const store = makeStore();
+		const restored = PlanStore.restore(store.toJSON());
+		expect(restored.getPlan()!.steps.map((s) => s.dependsOn)).toEqual([[], ["s1"], ["s2"]]);
+	});
+});

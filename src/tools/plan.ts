@@ -19,6 +19,12 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 				Type.Object({
 					title: Type.String({ description: "Short step title" }),
 					task: Type.String({ description: "Full task description for the subagent executing this step" }),
+					dependsOn: Type.Optional(
+						Type.Array(Type.String({ description: "Step ref this step depends on (id like 's1', or 1-based number as string)" }), {
+							description:
+								"Step ids whose reports are handed to this step automatically. Default: the previous step (first step: none).",
+						}),
+					),
 				}),
 				{ description: "Ordered steps, first runs first" },
 			),
