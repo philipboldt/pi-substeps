@@ -94,7 +94,7 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 				if (params.clear === true) {
 					if (!plan.getPlan()) return errorResult("No plan to clear.");
 					const tombstone = plan.clear();
-					persist(tombstone as never);
+					persist(tombstone);
 					return {
 						content: [{ type: "text", text: "Plan cleared. Call again with op 'set' (goal + steps) to create a new plan." }],
 						details: { op: "clear" },

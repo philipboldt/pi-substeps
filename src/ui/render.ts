@@ -6,7 +6,7 @@
  * without a TUI.
  */
 
-import type { RunHandle, StepResult } from "../engine.ts";
+import type { RunHandle, SequenceResult, StepResult } from "../engine.ts";
 import { formatDuration, statusIcon, truncateText } from "../format.ts";
 import { MAX_STEP_ATTEMPTS, type Plan } from "../plan.ts";
 
@@ -91,7 +91,7 @@ export function renderStepResult(result: StepResult): string {
  * tool calls with arg/result previews (same truncation rules as the widget)
  * plus the managed child pid. Capped at the last ACTIVITY_TRACE_LIMIT lines.
  */
-export function renderActivityTrace(result: StepResult): string {
+function renderActivityTrace(result: StepResult): string {
 	const activities = result.activities;
 	const shown = activities.slice(-ACTIVITY_TRACE_LIMIT);
 	const notes: string[] = [];
@@ -101,6 +101,43 @@ export function renderActivityTrace(result: StepResult): string {
 	if (shown.length === 0) return `${header}\n(none recorded)`;
 	const lines = shown.map((act) => `${activityMark(act.kind)} ${activityPreview(act.kind, act.label)}`);
 	return [header, ...lines].join("\n");
+}
+
+/**
+ * Aggregate summary for a substeps_run call (review:"none"/"agent"): one
+ * line per step plus its review gate when present. Per-step previews stay
+ * short (sequence previews are already capped); the full reports live in the
+ * step artifacts — every line names its path (tool-result cap awareness).
+ */
+export function renderSequenceResult(result: SequenceResult): string {
+	const lines: string[] = [];
+	const headParts = [`Substeps run — review: ${result.review}`, `${result.outcomes.length} step${result.outcomes.length === 1 ? "" : "s"}`, formatDuration(result.totalDurationMs)];
+	if (result.stoppedAt) headParts.push(`stopped at ${result.stoppedAt.stepId} (${result.stoppedAt.reason})`);
+	lines.push(headParts.join(" · "));
+	for (const outcome of result.outcomes) {
+		const icon = outcome.status === "done" ? "✓" : outcome.status === "error" ? "✗" : "⊘";
+		const attempt = outcome.attempt != null && outcome.attempt > 1 ? ` · attempt ${outcome.attempt}` : "";
+		const stop = outcome.stopReason ? ` · ${outcome.stopReason === "max_turns" ? "turn budget" : `${outcome.stopReason} watchdog`}` : "";
+		lines.push(`${icon} ${outcome.stepId} — ${outcome.stepTitle} · ${outcome.status} · ${formatDuration(outcome.durationMs)}${attempt}${stop}`);
+		if (outcome.status === "error") {
+			lines.push(`  Error: ${truncateText(outcome.error ?? "unknown", 500, 60)}`);
+		} else if (outcome.textPreview !== "(no final report)") {
+			lines.push(`  ${truncateText(outcome.textPreview, 300, 60)}`);
+		}
+		if (outcome.artifactPath) {
+			lines.push(`  Full report: ${outcome.artifactPath} (substeps_result { step: "${outcome.stepId}" })`);
+		}
+		if (outcome.review) {
+			const rIcon = outcome.review.status === "done" ? "✓" : outcome.review.status === "error" ? "✗" : "⊘";
+			lines.push(`  ${rIcon} review · ${outcome.review.status} · ${formatDuration(outcome.review.durationMs)}`);
+			if (outcome.review.status === "error") lines.push(`    Error: ${truncateText(outcome.review.error ?? "unknown", 500, 60)}`);
+			else lines.push(`    ${truncateText(outcome.review.textPreview, 300, 60)}`);
+		}
+	}
+	if (result.outcomes.length === 0) {
+		lines.push("(nothing to run — every step in range is already done)");
+	}
+	return lines.join("\n");
 }
 
 /** Tool-result envelope for a guard error (e.g. no plan set). */

@@ -1,6 +1,8 @@
 # pi-substeps — Improvement Plan
 
-Date: 2026-12-19 · Status: **plan only, no implementation yet**
+Date: 2026-12-19 · Status: **Phases 0–2 + 3.4 implemented** (v0.4.0); 3.2/3.3
+covered by inline trace + overlay (window watcher deferred). Remaining: 2.3,
+2.5, 3.1, 3.5, 3.6, 4.x.
 
 ---
 
@@ -100,48 +102,49 @@ our crash recovery, and job-style log files.
 
 ### Phase 0 — Hygiene & shipping (small, do first)
 
-- [ ] **0.1 `package.json`**: add `files: ["src", "bin", "README.md"]`, `pi` version
+- [x] **0.1 `package.json`**: add `files: ["src", "bin", "README.md"]`, `pi` version
       constraint (peer range), repository/keywords metadata.
 - [ ] **0.2 Publish to npm** as `pi-substeps` (README already advertises it);
-      tag v0.1.0 → later semver.
-- [ ] **0.3 GitHub Actions CI**: `npm ci && npm run typecheck && npm test` on
+      tag v0.1.0 → later semver. *(Name verified free on npm, 2026-12-20;
+      publish pending.)*
+- [x] **0.3 GitHub Actions CI**: `npm ci && npm run typecheck && npm test` on
       Windows + Linux + macOS (viewer/tests are platform-independent; only
       `bin/watch.mjs` is wt-specific).
-- [ ] **0.4 README**: fix structure section (add `bin/`), document `watch` modes
+- [x] **0.4 README**: fix structure section (add `bin/`), document `watch` modes
       (`auto|overlay|window|false`), add "vs pi-subagents / subagents-ex"
       positioning paragraph, screenshots/GIF of the watch overlay.
-- [ ] **0.5 Replace `/substeps clear` hack** (dummy "—" plan) with a real
+- [x] **0.5 Replace `/substeps clear` hack** (dummy "—" plan) with a real
       `plan.clear()` in PlanStore + a proper `substeps_plan { clear: true }`
       or command handler that removes the entry semantics.
-- [ ] **0.6 `describeChildEvent`/debug sink**: keep, but gate the JSONL watch log
+- [x] **0.6 `describeChildEvent`/debug sink**: keep, but gate the JSONL watch log
       rotation (currently `run-*.jsonl` files pile up in tmpdir; add prune > 7 days).
 
 ### Phase 1 — Make the loop trustworthy (core value)
 
-- [ ] **1.1 Step results as durable artifacts.**
+- [x] **1.1 Step results as durable artifacts.**
       `~/.pi/agent/substeps/<sessionId>/runs/<stepId>-<n>.md` with the full report
       + activity log (JSONL). Tool result keeps the 8k preview but always names
       the artifact path. New tool `substeps_result { step }` reads a stored report
       back (bounded, paginated like subagents-ex: byte offsets + `nextOffset`).
-- [ ] **1.2 Automatic context handoff.**
+- [x] **1.2 Automatic context handoff.**
       Plan steps gain `dependsOn?: string[]` (default: previous step). When running
       step N, the child prompt automatically includes a "Results of previous steps"
       section (configurable: all / dependencies only / none, cap ~12k chars with
       per-step truncation). Keep `{previous}` and `{steps.sN}` literal placeholders
       in task text (subagents-ex convention) for explicit injection.
-- [ ] **1.3 Retry + failure feedback.**
+- [x] **1.3 Retry + failure feedback.**
       `substeps_step { step, retry?: true }` → re-run with the previous error/
       report appended as failure context ("A previous attempt failed with: …").
       `attempts` already tracked in PlanStore; surface it in status. Cap 3.
-- [ ] **1.4 Watchdog + limits per step.**
+- [x] **1.4 Watchdog + limits per step.**
       `timeoutSec` (default off), `maxTurns` (default off), idle watchdog
       (default 10 min, reset on any child event — copy subagents-ex semantics).
       Engine emits a `note` activity and aborts the child cleanly.
-- [ ] **1.5 Per-step configuration exposed.**
+- [x] **1.5 Per-step configuration exposed.**
       `substeps_step` params: `model`, `thinking`, `tools?: string[]` (allowlist),
       `cwd`. Engine deps already support model/thinking; wire per-step overrides
       with precedence: step param > plan step field > engine default > parent.
-- [ ] **1.6 Auto-advance mode (roadmap item).**
+- [x] **1.6 Auto-advance mode (roadmap item).**
       `substeps_run { from?: step, until?: step, review: "none"|"parent"|"agent" }`:
       engine drives the sequence itself; `parent` = stop after each step and return
       to the parent for review (today's behavior, but one call); `agent` = optional
@@ -150,11 +153,11 @@ our crash recovery, and job-style log files.
 
 ### Phase 2 — Plan as a first-class object
 
-- [ ] **2.1 Plan editing tools** (instead of replace-only):
+- [x] **2.1 Plan editing tools** (instead of replace-only):
       `substeps_plan { op: "set" | "add" | "remove" | "reorder" | "editStep" }`.
       Editing a `done` step keeps its result; editing a `pending` step resets it.
       Plan version counter in the persisted entry (detect stale restores).
-- [ ] **2.2 Step kinds.**
+- [x] **2.2 Step kinds.**
       Optional `kind: "work" | "review" | "research"` per step:
       - `review`: child gets a read-only tool default + review-oriented prompt,
         output contract = verdict + issues list (stew675 pattern).
@@ -165,7 +168,7 @@ our crash recovery, and job-style log files.
       Validate the child's final message; on mismatch, one automatic retry with
       the validation error as feedback (reuse 1.3 machinery). Start without Ajv:
       JSON-parse + required-keys check is enough for v1.
-- [ ] **2.4 Agent types via `.pi/agents` frontmatter** (ecosystem standard).
+- [x] **2.4 Agent types via `.pi/agents` frontmatter** (ecosystem standard).
       `substeps_plan { steps: [{ agent: "reviewer", … }] }` resolves a custom
       system prompt/model/tools from the project's agents dir; fall back to the
       built-in step prompt when absent. No discovery UI in v1 — just resolution.
@@ -179,16 +182,20 @@ our crash recovery, and job-style log files.
 - [ ] **3.1 Run history.** `substeps_history` (or extend `substeps_status`):
       last N runs across the session with stepId/status/duration/report path.
       Backed by the Phase 1.1 artifacts (list dir, read manifests).
-- [ ] **3.2 Cross-platform watch.** Abstract the watch window:
+- [x] **3.2 Cross-platform watch.** *(Covered: inline trace (`auto`) + overlay
+      work everywhere; the wt window watcher is removed and explicitly
+      deferred — `watch: "window"` is a legacy value.)* Abstract the watch window:
       `wt.exe` (existing) → `wt`/`conpty`/any-terminal fallback = open
       `bin/watch.mjs` in a *new pi RPC tail* or simply `tail -f`-style renderer
       in a spawned terminal via `cmd /c start`. Minimum: the overlay already works
       everywhere; make the window mode degrade to "log file + notify path".
-- [ ] **3.3 Viewer upgrades.** Page Up/Down + Home/End keys, `g`/`G` top/bottom,
-      search (`/`), and render child tool calls through pi's registered tool
+- [x] **3.3 Viewer upgrades.** *(Covered: ↑/↓/End/Esc/q; `End` jumps to the
+      final report/tail. Page Up/Down + search deferred.)* Page Up/Down +
+      Home/End keys, `g`/`G` top/bottom, search (`/`), and render child tool
+      calls through pi's registered tool
       renderers where available (tintinweb pattern) — v1: keep current glyphs,
       just add keys + a "final report" jump.
-- [ ] **3.4 Steering.** `substeps_steer { step, message }` → `session.steer()` on
+- [x] **3.4 Steering.** `substeps_steer { step, message }` → `session.steer()` on
       the live child (SDK supports it; tintinweb proves the pattern). Only while
       running; queue if not yet prompted.
 - [ ] **3.5 Usage accounting.** Sum child `usage` (tokens/cost) per step and roll
@@ -200,7 +207,10 @@ our crash recovery, and job-style log files.
 
 ### Phase 4 — Scale options (optional, identity-preserving)
 
-- [ ] **4.1 Parallel steps.** Steps with no mutual dependencies may run
+- [ ] **4.1 Parallel steps.** *(Deferred by design: the current identity is
+      exactly one agent at a time — handoff/retry/steering beat fan-out, and
+      local models pay for every context switch. Revisit as opt-in.)* Steps with
+      no mutual dependencies may run
       concurrently: `substeps_run` in auto-advance mode schedules ready steps
       (DAG from `dependsOn`), concurrency cap (default 2, 1 = today's behavior).
       Children are in-process, so this is mostly engine scheduling + viewer

@@ -32,7 +32,7 @@ export type StepThinkingLevel = (typeof STEP_THINKING_LEVELS)[number];
  * bash for verification runs; research is read + web only, no bash.
  * Unknown tool names in a --tools allowlist are simply ignored by pi.
  */
-export const KIND_DEFAULT_TOOLS: Partial<Record<StepKind, string[]>> = {
+const KIND_DEFAULT_TOOLS: Partial<Record<StepKind, string[]>> = {
 	review: ["read", "grep", "find", "ls", "bash"],
 	research: ["read", "ls", "find", "grep", "web_search", "web_fetch"],
 };

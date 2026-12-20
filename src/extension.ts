@@ -25,6 +25,7 @@ import type { HandoffMode } from "./prompt.ts";
 import { pruneResults } from "./results.ts";
 import { createSubstepsPlanTool } from "./tools/plan.ts";
 import { createSubstepsResultTool } from "./tools/result.ts";
+import { createSubstepsRunTool } from "./tools/run.ts";
 import { createSubstepsStatusTool } from "./tools/status.ts";
 import { createSubstepsStepTool } from "./tools/step.ts";
 import { createSubstepsSteerTool } from "./tools/steer.ts";
@@ -33,7 +34,7 @@ import { openViewer } from "./ui/viewer.ts";
 
 const PLAN_ENTRY_TYPE = "substeps-plan";
 
-export type SubstepsChildKind = ChildBackend;
+type SubstepsChildKind = ChildBackend;
 
 /**
  * Child factory selection: steps run as managed `pi --mode rpc` child
@@ -110,11 +111,12 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 
 	// --- substeps tools ------------------------------------------------------
 
-	pi.registerTool(createSubstepsPlanTool({ plan, engine, persist }) as never);
-	pi.registerTool(createSubstepsStatusTool({ plan, engine, persist }) as never);
-	pi.registerTool(createSubstepsStepTool({ plan, engine, persist }) as never);
-	pi.registerTool(createSubstepsSteerTool({ plan, engine, persist }) as never);
-	pi.registerTool(createSubstepsResultTool({ plan, engine, persist, resultsDir: resolvedResultsDir, getSessionId }) as never);
+	pi.registerTool(createSubstepsPlanTool({ plan, engine, persist }));
+	pi.registerTool(createSubstepsStatusTool({ plan, engine, persist }));
+	pi.registerTool(createSubstepsStepTool({ plan, engine, persist }));
+	pi.registerTool(createSubstepsRunTool({ plan, engine, persist }));
+	pi.registerTool(createSubstepsSteerTool({ plan, engine, persist }));
+	pi.registerTool(createSubstepsResultTool({ plan, engine, persist, resultsDir: resolvedResultsDir, getSessionId }));
 
 	// --- /substeps command ---------------------------------------------------
 

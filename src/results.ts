@@ -27,6 +27,14 @@ export const RESULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /** File name pattern of step-result artifacts: s1-2.md (stepId 1, attempt 2). */
 const RESULT_FILE_RE = /^s\d+-\d+\.md$/;
 
+/** File name of a reviewer-gate artifact (substeps_run review:"agent"): s1-review.md. */
+const RESULT_REVIEW_FILE_RE = /^s\d+-review\.md$/;
+
+/** File name of a reviewer-gate artifact for one step. */
+function reviewFileName(stepId: string): string {
+	return `${stepId}-review.md`;
+}
+
 /** Session-id dir segment: keep filesystem-safe characters only. */
 export function sanitizeSessionId(sessionId: string): string {
 	const cleaned = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 128);
@@ -57,6 +65,11 @@ export interface ResultArtifactInput {
 	text: string;
 	error?: string;
 	activities: StepActivity[];
+	/**
+	 * Reviewer-gate artifact (substeps_run review:"agent"): stored as
+	 * <stepId>-review.md instead of <stepId>-<attempt>.md (attempt ignored).
+	 */
+	review?: boolean;
 }
 
 /**
@@ -65,14 +78,16 @@ export interface ResultArtifactInput {
  * fails (read-only fs, race, ...). Never throws.
  */
 export function writeResultArtifact(input: ResultArtifactInput): string | undefined {
-	const filePath = resultFilePath(input.resultsDir, input.sessionId, input.stepId, input.attempt);
+	const filePath = input.review
+		? join(resultDir(input.resultsDir, input.sessionId), reviewFileName(input.stepId))
+		: resultFilePath(input.resultsDir, input.sessionId, input.stepId, input.attempt);
 	const durationMs = input.endedAt != null ? input.endedAt - input.startedAt : undefined;
 	const activities = input.activities.slice(-RESULT_ACTIVITY_LIMIT);
 	const lines: string[] = [
-		`# Substeps step result: ${input.stepId} — ${input.stepTitle}`,
+		`# Substeps ${input.review ? "review" : "step"} result: ${input.stepId} — ${input.stepTitle}`,
 		"",
 		`- step: ${input.stepId}`,
-		`- attempt: ${input.attempt}`,
+		...(input.review ? ["- review: true"] : [`- attempt: ${input.attempt}`]),
 		`- status: ${input.status}`,
 		`- startedAt: ${new Date(input.startedAt).toISOString()}`,
 		...(input.endedAt != null ? [`- endedAt: ${new Date(input.endedAt).toISOString()}`] : []),
@@ -103,7 +118,10 @@ export function writeResultArtifact(input: ResultArtifactInput): string | undefi
 
 export interface ResultFileInfo {
 	stepId: string;
+	/** Attempt number; 0 for reviewer-gate artifacts (see `review`). */
 	attempt: number;
+	/** True for reviewer-gate artifacts (<stepId>-review.md). */
+	review?: boolean;
 	path: string;
 	mtimeMs: number;
 }
@@ -122,8 +140,9 @@ export function listResultFiles(resultsDir: string, sessionId: string): ResultFi
 		return out;
 	}
 	for (const name of names) {
-		const match = name.match(/^s(\d+)-(\d+)\.md$/);
-		if (!match) continue;
+		const isReview = RESULT_REVIEW_FILE_RE.test(name);
+		const match = isReview ? null : name.match(/^s(\d+)-(\d+)\.md$/);
+		if (!isReview && !match) continue;
 		const filePath = join(dir, name);
 		let mtimeMs = 0;
 		try {
@@ -131,7 +150,12 @@ export function listResultFiles(resultsDir: string, sessionId: string): ResultFi
 		} catch {
 			continue; // vanished mid-scan
 		}
-		out.push({ stepId: `s${match[1]}`, attempt: Number(match[2]), path: filePath, mtimeMs });
+		if (isReview) {
+			const reviewStepId = name.slice(0, -"-review.md".length);
+			out.push({ stepId: reviewStepId, attempt: 0, review: true, path: filePath, mtimeMs });
+			continue;
+		}
+		out.push({ stepId: `s${match![1]}`, attempt: Number(match![2]), path: filePath, mtimeMs });
 	}
 	out.sort((a, b) => b.attempt - a.attempt || a.stepId.localeCompare(b.stepId, "en", { numeric: true }));
 	return out;
@@ -139,10 +163,22 @@ export function listResultFiles(resultsDir: string, sessionId: string): ResultFi
 
 /**
  * Resolve the artifact file for a step: explicit attempt, else the highest
- * stored one. Throws when the step has no stored artifact (yet).
+ * stored one. `review: true` resolves the reviewer-gate artifact instead.
+ * Throws when the step has no stored artifact (yet).
  */
-export function resolveResultFile(resultsDir: string, sessionId: string, stepId: string, attempt?: number): ResultFileInfo {
-	const files = listResultFiles(resultsDir, sessionId).filter((file) => file.stepId === stepId);
+export function resolveResultFile(
+	resultsDir: string,
+	sessionId: string,
+	stepId: string,
+	attempt?: number,
+	review?: boolean,
+): ResultFileInfo {
+	const all = listResultFiles(resultsDir, sessionId).filter((file) => file.stepId === stepId);
+	const files = review ? all.filter((file) => file.review) : all.filter((file) => !file.review);
+	if (review) {
+		if (!files[0]) throw new Error(`No stored review result for ${stepId} yet. Run the sequence with review "agent" first.`);
+		return files[0];
+	}
 	if (attempt != null) {
 		const exact = files.find((file) => file.attempt === attempt);
 		if (!exact) throw new Error(`No stored result for ${stepId} attempt ${attempt}. Use substeps_status to see steps.`);
@@ -156,6 +192,8 @@ export function resolveResultFile(resultsDir: string, sessionId: string, stepId:
 export interface ResultPageOptions {
 	/** Explicit attempt; default: the latest stored one. */
 	attempt?: number;
+	/** Read the reviewer-gate artifact (<stepId>-review.md) instead. */
+	review?: boolean;
 	/** UTF-8 byte offset; default 0. */
 	offset?: number;
 	/** Page size in UTF-8 bytes; default 4096, max 16384. */
@@ -165,6 +203,8 @@ export interface ResultPageOptions {
 export interface ResultPage {
 	stepId: string;
 	attempt: number;
+	/** True when the page came from a reviewer-gate artifact. */
+	review?: boolean;
 	path: string;
 	offset: number;
 	totalBytes: number;
@@ -184,7 +224,7 @@ export function readResultPage(resultsDir: string, sessionId: string, stepId: st
 	if (!Number.isSafeInteger(limit) || limit < 1 || limit > RESULT_PAGE_MAX_BYTES) {
 		throw new Error(`Result limit must be an integer from 1 to ${RESULT_PAGE_MAX_BYTES}`);
 	}
-	const file = resolveResultFile(resultsDir, sessionId, stepId, options.attempt);
+	const file = resolveResultFile(resultsDir, sessionId, stepId, options.attempt, options.review);
 	let buffer: Buffer;
 	try {
 		buffer = readFileSync(file.path);
@@ -200,6 +240,7 @@ export function readResultPage(resultsDir: string, sessionId: string, stepId: st
 	return {
 		stepId: file.stepId,
 		attempt: file.attempt,
+		...(file.review ? { review: true } : {}),
 		path: file.path,
 		offset,
 		totalBytes,
@@ -268,7 +309,7 @@ export function pruneResults(resultsDir: string, opts: { now?: number; maxAgeMs?
 			continue;
 		}
 		for (const name of names) {
-			if (!RESULT_FILE_RE.test(name)) continue;
+			if (!RESULT_FILE_RE.test(name) && !RESULT_REVIEW_FILE_RE.test(name)) continue;
 			const filePath = join(dir, name);
 			try {
 				const stat = statSync(filePath);

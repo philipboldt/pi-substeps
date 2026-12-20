@@ -1,6 +1,12 @@
 # REFACTORING-PLAN.md — pi-substeps deep refactoring
 
-Status: proposed (after Phase M + M5, commit `2099cff`, 134 tests green).
+Status: **done** — R1–R7 landed (2026-12-20; 349 tests green). R7's final
+sweep additionally removed the two `as never` casts in `extension.ts`
+(`pi.registerTool`) and the unused `bin/watch.mjs` + `src/ui/watch-window.ts`
+(the external-window watcher is deferred; inline trace + overlay cover it).
+
+*(Originally: proposed after Phase M + M5, commit `2099cff`, 134 tests
+ green.)*
 Goal: **behavior-preserving** restructure into clean module boundaries, hardened
 types, deduplicated harnesses, and a test suite with shared fakes. No new
 features, no new runtime deps, every phase leaves `npm test` + `npm run

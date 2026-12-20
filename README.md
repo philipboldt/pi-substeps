@@ -1,14 +1,16 @@
 # pi-substeps
 
 Plan-driven sequential substeps for [pi](https://pi.dev): the main session plans, then
-**one subagent per step** runs each step with a **clean context**, the parent reviews the
-result, and launches the next step. A live overlay shows what the subagent is doing.
+**one subagent child per step** runs each step with a **clean context**, the parent reviews
+the result, and launches the next step — or the engine drives the whole range itself
+(review-gated). Result artifacts, automatic context handoff, retry with failure feedback,
+a watchdog, mid-run steering, and a live watch overlay round out the loop.
 
 ## Install
 
 ```bash
 pi install ./pi_agent          # local
-# or after publishing:
+# or after publishing (name verified free on npm, 2026-12-20):
 pi install npm:pi-substeps
 # or try once:
 pi -e ./pi_agent
@@ -16,13 +18,18 @@ pi -e ./pi_agent
 
 ## How it works
 
-1. The main pi session plans and stores the plan with the `substeps_plan` tool.
-2. `substeps_step { step: 1 }` spawns a **fresh subagent** with a structured
-   prompt: goal, the step task, optional parent context, and the plan status overview.
-3. Only **one subagent runs at a time** (the engine enforces it).
+1. The main pi session plans and stores the plan with the `substeps_plan` tool
+   (edit it later with `add`/`remove`/`reorder`/`editStep` — a `done` step keeps its result).
+2. `substeps_step { step: 1 }` spawns a **fresh subagent child** with a structured
+   prompt: goal, the step task, an automatic **handoff section** with the reports of the
+   step's `dependsOn` steps, optional parent context, `{previous}` / `{steps.sN}`
+   placeholders, and the plan status overview.
+3. Only **one subagent runs at a time** (the engine enforces it — by design: exactly
+   one child, one task, one at a time).
 4. When the step settles, the subagent's final report returns to the parent as the tool
-   result — including a compact **activity trace** (what the subagent did) plus the
-   child's pid. The parent reviews it and runs the next step.
+   result — a compact preview plus the path of the durable **result artifact** (full
+   report + activity log). The parent reviews it and runs the next step, or
+   `substeps_run` drives the sequence itself.
 
 ## Managed child process
 
@@ -43,6 +50,57 @@ By default each step runs in **one managed child process** —
   (`SessionManager.inMemory()`), which is fully tested as a fallback.
 - Verify end-to-end: `node test/e2e-managed-child.mjs` — spawns a real child,
   checks the OS process list, the pid record lifecycle, and orphan cleanup.
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `substeps_plan` | `{ goal, steps, op?, clear? }` — create or edit the plan. Ops: `set` (default, replace), `add`, `remove`, `reorder`, `editStep`; `clear: true` drops the plan. Steps carry optional `dependsOn`, `kind`, `agent`, and per-step `model`/`thinking`/`tools` overrides. |
+| `substeps_status` | Plan + step statuses + attempts + active/last run |
+| `substeps_step` | `{ step, task?, context?, handoff?, retry?, model?, thinking?, tools?, cwd?, watch? }` — run one step with a fresh subagent |
+| `substeps_run` | `{ from?, until?, review?, context?, watch? }` — auto-advance: the engine drives a range of steps itself (see below) |
+| `substeps_steer` | `{ step, message }` — steer the currently running step's subagent (delivered after its current turn) |
+| `substeps_result` | `{ step, attempt?, review?, offset?, limit? }` — read a stored step report back (paginated by UTF-8 byte offsets) |
+
+### Step kinds, agent types, per-step config
+
+- `kind: "work" | "review" | "research"` — `review` gets a review-oriented prompt with a
+  verdict/issues contract and read-only default tools; `research` gets read + web tools,
+  no bash.
+- `agent: "reviewer"` — resolved from `<cwd>/.pi/agents/<name>.md` frontmatter
+  (`model`, `thinking`, `tools`, plus the markdown body as system prompt); the
+  ecosystem-standard convention, no new format.
+- Per-step `model` / `thinking` / `tools` / `cwd` overrides. Precedence:
+  step param (`substeps_step`) > plan step field > agent type > engine default.
+
+### Auto-advance (`substeps_run`)
+
+`substeps_step` stays the single-step manual default. `substeps_run { from?, until?, review? }`
+lets the engine drive a range — always exactly one child at a time:
+
+- `review: "parent"` (default) — run the **next** step in range, return its report for
+  your review; call again to advance.
+- `review: "none"` — run every step in range, stop on the first error/abort, return an
+  aggregated summary.
+- `review: "agent"` — like `none`, but a **reviewer child gates every step**:
+  worker settles → reviewer runs (verdict contract) → next worker. Each reviewer's
+  report is stored as a durable `<stepId>-review.md` artifact.
+
+### Handoff, retry, watchdog, steering
+
+- **Handoff** — every settled step's report is stored durably; step N's prompt
+  automatically includes a "Results of previous steps" section. Control it with the
+  step's `dependsOn` list and `substeps_step { handoff: "deps" | "all" | "none" }`
+  (default `deps`; ~12k char cap with per-step truncation). `{previous}` and
+  `{steps.sN}` placeholders in the task text are substituted literally.
+- **Retry** — `substeps_step { step, retry: true }` re-runs a failed step with the
+  previous error/report appended as failure feedback (max 3 attempts, tracked in status).
+- **Watchdog** — optional `timeoutSec` and `maxTurns` per step; an **idle watchdog**
+  (default 10 min, reset by any child event) aborts stalled children. Process-wide
+  defaults via `PI_SUBSTEPS_IDLE_TIMEOUT_MS` / `PI_SUBSTEPS_TIMEOUT_SEC` /
+  `PI_SUBSTEPS_MAX_TURNS`.
+- **Steering** — `substeps_steer { step, message }` delivers a course-correction to the
+  running child (only while it runs; the RPC/in-process handles both support it).
 
 ## Live progress channel
 
@@ -68,73 +126,141 @@ so `node test/plan-driver.mjs …` prints them live as `[progress]` lines (plus
 call), and `tail -f` IS the live view. The step tool result remains the source
 of truth; the channel is pure observability.
 
-## Tools
+## Watch modes
 
-| Tool | Purpose |
+The `watch` param of `substeps_step` / `substeps_run` controls in-TUI visibility:
+
+| Mode | Behavior |
 |---|---|
-| `substeps_plan` | `{ goal, steps: [{title, task}] }` — store/replace the plan |
-| `substeps_status` | Plan + step statuses + active/last run |
-| `substeps_step` | `{ step, task?, context?, watch? }` — run one step with a fresh subagent |
-| `substeps_result` | `{ step, attempt?, offset?, limit? }` — read a stored step report back (paginated) |
+| `auto` (default) | Live trace renders **inline in the chat window** inside the tool block (nothing below the input line; RPC mode: notify progress lines) |
+| `overlay` | Full-screen scrollable overlay (`↑/↓` scroll, `End` follows the tail, `Esc/q` closes) |
+| `false` | Compact status header only |
+
+`"window"` (a separate Windows Terminal window) is a legacy value — accepted by the
+coercion but currently falls back to `auto`; the external-window watcher is
+explicitly deferred (see Roadmap). `/substeps watch` (**alt+w**) always opens the
+overlay for the running/last step.
 
 ## Commands & shortcuts
 
 - `/substeps` — status overview
-- `/substeps watch` (or **alt+w**) — live overlay of the running/last subagent: streamed
-  text, tool calls, final report. `↑/↓` scroll, `End` follows the tail, `Esc/q` closes.
-- `/substeps clear` — clear the plan
-
-While a step runs, the live trace appears **inline in the chat window** inside
-the `substeps_step` tool block (`watch: "auto"`, nothing below the input line);
-the overlay is for explicit full inspection (`/substeps watch`, **alt+w**, or
-`watch: "overlay"`). `watch: false` shows only the compact status header while
-running. No separate terminal window is opened.
+- `/substeps watch` (or **alt+w**) — live overlay of the running/last subagent
+- `/substeps clear` — clear the plan (same as `substeps_plan { clear: true }`)
 
 ## Persistence
 
 The plan is appended to the session as a custom entry (`substeps-plan`) and restored on
-session start (newest entry wins). Steps left `running` by a crash are recovered to
-`pending`.
+session start (newest entry wins, version-checked; edits keep surviving step results,
+removes use a tombstone). Steps left `running` by a crash are recovered to `pending`.
 
 Every settled step is additionally persisted as a durable result artifact
 (`<tmpdir>/pi-substeps/results/<sessionId>/<stepId>-<attempt>.md` — override with
-`PI_SUBSTEPS_RESULTS_DIR`) containing the full report plus the activity log as JSONL.
-The `substeps_step` tool result keeps its 8k-char preview but always names the artifact
-path; `substeps_result { step: "s1" }` reads stored reports back with bounded,
-byte-offset-paginated pages (`nextOffset`). Artifacts older than 7 days are pruned at
-boot.
+`PI_SUBSTEPS_RESULTS_DIR`) containing the full report plus the activity log as JSONL;
+reviewer gates land as `<stepId>-review.md`. The `substeps_step` tool result keeps its
+8k-char preview but always names the artifact path; `substeps_result { step: "s1" }`
+reads stored reports back with bounded, byte-offset-paginated pages (`nextOffset`).
+Artifacts older than 7 days are pruned at boot.
 
 ## Recursion guard
 
-Child subagents get `substeps_plan`, `substeps_status`, `substeps_step`, and `substeps_result`
-excluded, so a
-subagent cannot spawn subagents.
+Child subagents get the `substeps_*` tools excluded, so a subagent cannot spawn
+subagents — one level of orchestration, enforced.
+
+## Positioning — vs other subagent extensions
+
+- **[tintinweb/pi-subagents](https://github.com/tintinweb/pi-subagents)** — the generic
+  fan-out leader: parallel background agents, fleet views, nested subagents, scripted
+  workflows. Use it when you want many agents at once.
+- **[idrassi/pi-extension-subagents-ex](https://github.com/idrassi/pi-extension-subagents-ex)**
+  — RPC workers with output contracts and budgets. pi-substeps borrows its best ideas
+  (watchdog semantics, `{previous}` placeholders, paginated durable outputs,
+  retries-with-failure-feedback).
+- **[stew675/pi-orchestration](https://github.com/stew675/pi-orchestration)** —
+  orchestrator-LLM drives a user-editable plan file. pi-substeps borrows its
+  review/validator pass as a first-class step kind and reviewer gate.
+
+**pi-substeps is the sequential plan-loop specialist**: deterministic, parent-reviewed
+step execution with a clean-context child per step — "plan → execute → review →
+continue" with real observability. The identity is *the loop being right* (plan
+editing, review passes, handoff quality, trustworthy reports) and exactly one child
+running at a time. Fan-out/parallelism is deliberately not the identity; it's a
+deferred option (below).
+
+## Configuration (env)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PI_SUBSTEPS_CHILD` | `rpc` | `rpc` (managed child) or `inprocess` (legacy SDK session) |
+| `PI_SUBSTEPS_RUNS_DIR` | `tmpdir/pi-substeps/runs` | pid-record dir |
+| `PI_SUBSTEPS_RESULTS_DIR` | `<runs root>/results` | step-result artifacts |
+| `PI_SUBSTEPS_SETTLE_GRACE_MS` | `2000` | settle sweep grace |
+| `PI_SUBSTEPS_PROGRESS_THROTTLE_MS` | `1500` | progress line throttle |
+| `PI_SUBSTEPS_PROGRESS_MAX_LINES` | `120` | progress line cap per run |
+| `PI_SUBSTEPS_IDLE_TIMEOUT_MS` | `600000` | idle watchdog window (`0` = off) |
+| `PI_SUBSTEPS_TIMEOUT_SEC` | off | per-step hard timeout |
+| `PI_SUBSTEPS_MAX_TURNS` | off | per-step turn budget |
+| `PI_SUBSTEPS_CLI` | resolved | pi CLI bundle path (see `src/cli-path.ts`) |
+| `PI_SUBSTEPS_DEBUG` | off | `1` → mirror child events to stderr |
 
 ## Development
 
 ```bash
 npm install
-npm test          # vitest, 64 tests
+npm test          # vitest, 349 tests
 npm run typecheck # tsc --noEmit
+node test/e2e-managed-child.mjs   # managed-child e2e smoke
 ```
 
 Structure:
 
 ```
 src/
-├── extension.ts   # pi entry: tools, /substeps command, alt+w, viewer wiring
-├── engine.ts      # StepEngine: single-active guard, activity log, results
-├── child.ts       # ChildFactory boundary + SDK default (dynamic import)
-├── plan.ts        # PlanStore: pure plan/step state
-├── viewer.ts      # SubstepViewer: live watch component
-└── format.ts      # tool-call summaries, truncation, durations
+├── extension.ts      # pi entry: tool/command/shortcut registration, session_start wiring
+├── engine.ts         # StepEngine: single-active guard, runStep/runSequence, retry,
+│                     # watchdog, reviewer gate, activity log, artifacts
+├── plan.ts           # PlanStore: plan/step state + editing ops, step kinds
+├── prompt.ts         # step/review prompt building, handoff sections, placeholders
+├── results.ts        # durable step-result artifacts: write/read/prune, pagination
+├── agents.ts         # .pi/agents/<name>.md frontmatter resolution
+├── config.ts         # typed PI_SUBSTEPS_* env parsing (single doc point)
+├── cli-path.ts       # pi CLI resolution (src + tests share it)
+├── progress.ts       # live progress emitter (throttle/batch/cap)
+├── format.ts         # tool-call summaries, truncation, durations, event descriptions
+├── viewer.ts         # SubstepViewer TUI component
+├── child/
+│   ├── types.ts      # ChildEvent/ChildHandle/ChildFactory + tool-exclusion names
+│   ├── rpc.ts        # rpcChildFactory: managed pi RPC child (default)
+│   ├── sdk.ts        # in-process SDK child (fallback)
+│   ├── process.ts    # killTree, pid/ancestor probes
+│   └── records.ts    # pid records, orphan reconciliation, log pruning
+├── tools/
+│   ├── plan.ts       # substeps_plan
+│   ├── status.ts     # substeps_status
+│   ├── step.ts       # substeps_step
+│   ├── run.ts        # substeps_run (auto-advance)
+│   ├── steer.ts      # substeps_steer
+│   └── result.ts     # substeps_result
+└── ui/
+    ├── render.ts     # tool-result renderers, status/live lines
+    ├── widget.ts     # live widget under the prompt
+    └── viewer.ts     # overlay host (ctx.ui.custom)
+
+bin/
+└── stream-render.mjs # stream renderer shared with test/ demos and drivers
+dev/                  # local repro/screenshot PowerShell scripts (not shipped)
+test/                 # vitest suites + RPC drivers (plan-driver, e2e-*)
 ```
 
 `StepEngine` is dependency-injected (`PlanStore` + `ChildFactory`), so all orchestration
-logic is tested without pi or a model; the SDK import in `child.ts` is dynamic.
+logic is tested without pi or a model; the SDK import in `child/sdk.ts` is dynamic.
 
 ## Roadmap
 
-- [ ] wt-watcher: run the live view in a second Windows Terminal window
-- [ ] Auto-advance: optional engine-driven step loop with a review pass
-- [ ] Per-step model/thinking overrides
+- [ ] Parallel steps / DAG scheduling (PLAN.md 4.1) — **deferred by design**: the
+      current identity is exactly one agent at a time (local models pay for every
+      context switch; handoff/retry/steering beat fan-out). Revisit as opt-in.
+- [ ] wt-watcher: run the live view in a second Windows Terminal window — **deferred**
+      (inline trace + overlay cover the need; `watch: "window"` is a legacy value).
+- [ ] Structured output contracts (PLAN.md 2.3) and clarification channel (2.5)
+- [ ] Usage accounting, run history tool, viewer keys/search, event bus (Phase 3)
+- [ ] Worktree isolation, nested subagents with depth cap, background steps (Phase 4)

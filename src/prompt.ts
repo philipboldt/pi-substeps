@@ -153,6 +153,62 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 	return parts.join("\n");
 }
 
+/** Cap for the worker report carried into a reviewer prompt (subagents-ex style bound). */
+const REVIEW_REPORT_CAP = 8_000;
+
+export interface ReviewPrompt {
+	goal: string;
+	stepTitle: string;
+	stepTask: string;
+	stepNumber: number;
+	stepCount: number;
+	/** Plan overview lines with statuses, for orientation. */
+	planOverview: string;
+	/** The worker's final report (engine caps it to REVIEW_REPORT_CAP). */
+	report: string;
+}
+
+/**
+ * Prompt for the auto-advance reviewer child (PLAN.md 1.6, review:"agent"):
+ * a fresh clean-context child that gates one worker step. Same verdict/output
+ * contract as a kind:"review" plan step (stew675/pi-orchestration pattern);
+ * the verdict stays a prompt contract for v1 (no parsing yet).
+ */
+export function buildReviewPrompt(prompt: ReviewPrompt): string {
+	const report = prompt.report.trim() || "(no final report from the worker subagent)";
+	const capped = report.length > REVIEW_REPORT_CAP ? report.slice(0, REVIEW_REPORT_CAP) + "\n…(truncated)" : report;
+	const parts: string[] = [
+		`# Review of substep ${prompt.stepNumber}/${prompt.stepCount}: ${prompt.stepTitle}`,
+		"",
+		"You are a reviewer subagent gating one step of a larger plan. The worker step just",
+		"settled; your job is to evaluate its output against the step's task and the overall",
+		"goal before the sequence advances. You have a clean context: everything you need is",
+		"in this message. Inspect the workspace directly (read-only tools, plus bash for",
+		"verification commands like tests). Do not fix issues yourself; report them.",
+		"",
+		"## Overall goal",
+		prompt.goal,
+		"",
+		"## The step you review",
+		prompt.stepTask,
+		"",
+		"## Worker report",
+		capped,
+		"",
+		"## Plan status",
+		prompt.planOverview,
+		"",
+		"## Reporting",
+		"End with a concise review report whose FIRST line is the verdict:",
+		"",
+		"- `Verdict: pass` or `Verdict: fail` (exactly this form, on its own line)",
+		"- `## Issues` — a numbered list of concrete issues (file path + description +",
+		"  severity); write `none` when the review found nothing",
+		"- What you checked, and commands/tests run with their results",
+	];
+	return parts.join("\n");
+}
+
 export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string; kind?: string; agent?: string }>): string {
 	return steps
 		.map((step) => {

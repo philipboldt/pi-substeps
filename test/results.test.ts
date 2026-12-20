@@ -111,6 +111,48 @@ describe("writeResultArtifact", () => {
 	});
 });
 
+describe("reviewer-gate artifacts", () => {
+	it("writes <stepId>-review.md with a review header and lists it as a review file", () => {
+		const dir = tempDir("substeps-results-");
+		const path = write({ resultsDir: dir, sessionId: "sess-1", stepId: "s1", attempt: 1, review: true, text: "Verdict: pass." })!;
+		expect(path).toBe(join(dir, "sess-1", "s1-review.md"));
+		const content = readFileSync(path, "utf8");
+		expect(content).toContain("# Substeps review result: s1");
+		expect(content).toContain("- review: true");
+		expect(content).not.toContain("- attempt:");
+		const files = listResultFiles(dir, "sess-1");
+		expect(files).toHaveLength(1);
+		expect(files[0]).toMatchObject({ stepId: "s1", attempt: 0, review: true });
+	});
+
+	it("readResultPage review:true reads the review file; normal resolution skips it", () => {
+		const dir = tempDir("substeps-results-");
+		write({ resultsDir: dir, sessionId: "s", stepId: "s2", attempt: 1, text: "Worker report." });
+		write({ resultsDir: dir, sessionId: "s", stepId: "s2", attempt: 1, review: true, text: "Verdict: pass." });
+		const normal = readResultPage(dir, "s", "s2");
+		expect(normal.text).toContain("Worker report.");
+		expect(normal.review).toBeUndefined();
+		const review = readResultPage(dir, "s", "s2", { review: true });
+		expect(review.review).toBe(true);
+		expect(review.text).toContain("Verdict: pass.");
+	});
+
+	it("throws clearly when a step has no review artifact yet", () => {
+		const dir = tempDir("substeps-results-");
+		write({ resultsDir: dir, sessionId: "s", stepId: "s3", attempt: 1 });
+		expect(() => readResultPage(dir, "s", "s3", { review: true })).toThrow(/No stored review result for s3/);
+	});
+
+	it("prunes aged review artifacts too", () => {
+		const dir = tempDir("substeps-results-");
+		const now = Date.now();
+		const path = write({ resultsDir: dir, sessionId: "s", stepId: "s4", attempt: 1, review: true })!;
+		const t = new Date(now - 8 * 24 * 60 * 60 * 1000);
+		utimesSync(path, t, t);
+		expect(pruneResults(dir, { now })).toEqual([join("s", "s4-review.md")]);
+	});
+});
+
 describe("readResultPage", () => {
 	it("returns the full file when it fits in one page", () => {
 		const dir = tempDir("substeps-results-");

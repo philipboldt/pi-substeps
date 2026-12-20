@@ -85,10 +85,13 @@ export function statusIcon(status: "pending" | "running" | "done" | "error" | "a
 	}
 }
 /** Compact one-line description of a child session event (debug log / watchers). */
-export function describeChildEvent(event: { type: string; [key: string]: unknown }): string {
-	switch (event.type) {
+export function describeChildEvent<T extends { type: string }>(event: T): string {
+	// Widened for callers passing a ChildEvent discriminated union member; the
+	// branches below read their fields through local casts anyway.
+	const e = event as { type: string; [key: string]: unknown };
+	switch (e.type) {
 		case "message_update": {
-			const update = event.assistantMessageEvent as { type?: string; delta?: string; toolName?: string } | undefined;
+			const update = e.assistantMessageEvent as { type?: string; delta?: string; toolName?: string } | undefined;
 			switch (update?.type) {
 				case "text_delta":
 					return update.delta ? `text ${JSON.stringify(update.delta)}` : "text_delta";
@@ -110,19 +113,19 @@ export function describeChildEvent(event: { type: string; [key: string]: unknown
 			}
 		}
 		case "tool_execution_start": {
-			const args = JSON.stringify(event.args ?? event.input ?? {});
-			return `tool_start ${String(event.toolName ?? "?")} ${args.length > 300 ? args.slice(0, 300) + "…" : args}`;
+			const args = JSON.stringify(e.args ?? e.input ?? {});
+			return `tool_start ${String(e.toolName ?? "?")} ${args.length > 300 ? args.slice(0, 300) + "…" : args}`;
 		}
 		case "tool_execution_end": {
-			const preview = resultPreview(event.result);
-			return `tool_end ${String(event.toolName ?? "?")} isError=${String(event.isError ?? false)}${preview ? ` ${JSON.stringify(preview)}` : ""}`;
+			const preview = resultPreview(e.result);
+			return `tool_end ${String(e.toolName ?? "?")} isError=${String(e.isError ?? false)}${preview ? ` ${JSON.stringify(preview)}` : ""}`;
 		}
 		case "agent_settled":
 			return "agent_settled";
 		case "agent_start":
 			return "agent_start";
 		case "auto_retry_start":
-			return `retry ${String(event.attempt)}/${String(event.maxAttempts)}`;
+			return `retry ${String(e.attempt)}/${String(e.maxAttempts)}`;
 		default:
 			return event.type;
 	}

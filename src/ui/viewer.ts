@@ -33,8 +33,8 @@ export function openViewer(engine: ViewerEngine, plan: Pick<PlanStore, "getPlan"
 			const component = createSubstepViewerComponent({
 				getRun: () => engine.active ?? engine.last,
 				getGoal: () => plan.getPlan()?.goal ?? "",
-				theme: theme as never,
-				keybindings: keybindings as never,
+				theme,
+				keybindings,
 				requestRender: () => tui.requestRender(),
 				done: () => {
 					unsubscribe();

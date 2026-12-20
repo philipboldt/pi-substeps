@@ -183,7 +183,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				inlineLive?: boolean;
 				activities?: Array<{ kind: string; label: string }>;
 			} | undefined;
-			if (!details?.stepId) return undefined as never;
+			if (!details?.stepId) return { render: () => [], invalidate(): void {} };
 
 			const expanded = (options as { expanded?: boolean } | undefined)?.expanded === true;
 			const status = details.status ?? "running";
@@ -230,7 +230,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					return lines;
 				},
 				invalidate(): void {},
-			} as never;
+			};
 		},
 	});
 }

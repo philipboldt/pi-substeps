@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -903,5 +903,185 @@ describe("per-step config + agent types (1.5/2.4)", () => {
 		const { engine, options } = makeConfigEngine({ title: "Do it", task: "Do the thing", agent: "elsewhere" }, { cwd: other });
 		await engine.runStep(1, { cwd: root });
 		expect(options[0].model).toBe("found");
+	});
+});
+
+describe("runSequence — auto-advance loop (1.6)", () => {
+	function makeSeqEngine(
+		stepCount = 3,
+		opts: { failChild?: (index: number) => boolean; autoRelease?: boolean; resultsDir?: string } = {},
+	) {
+		const plan = new PlanStore();
+		plan.setPlan(
+			"Seq goal",
+			Array.from({ length: stepCount }, (_, i) => ({ title: `Step ${i + 1}`, task: `Do thing ${i + 1}` })),
+		);
+		const children: FakeChild[] = [];
+		const createChild: ChildFactory = async () => {
+			const child = new FakeChild({ autoRelease: opts.autoRelease });
+			const index = children.length;
+			if (opts.failChild?.(index)) child.failWith = new Error(`boom ${index}`);
+			children.push(child);
+			return child;
+		};
+		const engine = new StepEngine({
+			plan,
+			createChild,
+			...(opts.resultsDir ? { resultsDir: opts.resultsDir, getSessionId: () => "seqsession" } : {}),
+		});
+		return { engine, plan, children };
+	}
+
+	it("review:none runs the whole range in plan order, one child per step", async () => {
+		const { engine, plan, children } = makeSeqEngine(3);
+		const result = await engine.runSequence({ review: "none" });
+
+		expect(result.review).toBe("none");
+		expect(result.outcomes.map((o) => o.stepId)).toEqual(["s1", "s2", "s3"]);
+		expect(result.outcomes.every((o) => o.status === "done")).toBe(true);
+		expect(result.stoppedAt).toBeUndefined();
+		expect(children).toHaveLength(3);
+		expect(plan.getPlan()!.steps.every((s) => s.status === "done")).toBe(true);
+		// Each child got its own step prompt; later steps carry the handoff.
+		expect(children[0].prompts[0]).toContain("# Subagent step 1/3");
+		expect(children[0].prompts[0]).toContain("Do thing 1");
+		expect(children[1].prompts[0]).toContain("# Subagent step 2/3");
+		expect(children[1].prompts[0]).toContain("Results of previous steps");
+	});
+
+	it("review:none breaks on the first failed step (later steps stay pending)", async () => {
+		const { engine, plan, children } = makeSeqEngine(3, { failChild: (i) => i === 1 });
+		const result = await engine.runSequence({ review: "none" });
+
+		expect(result.outcomes).toHaveLength(2);
+		expect(result.outcomes[0].status).toBe("done");
+		expect(result.outcomes[1]).toMatchObject({ stepId: "s2", status: "error" });
+		expect(result.outcomes[1].error).toContain("boom 1");
+		expect(result.stoppedAt).toEqual({ stepId: "s2", reason: "error" });
+		expect(children).toHaveLength(2);
+		expect(plan.step("s3")?.status).toBe("pending");
+	});
+
+	it("the default `from` skips settled steps; a re-run over a done plan is empty", async () => {
+		const { engine } = makeSeqEngine(2);
+		await engine.runStep(1);
+		const result = await engine.runSequence({ review: "none" });
+		expect(result.outcomes.map((o) => o.stepId)).toEqual(["s2"]);
+		const again = await engine.runSequence({ review: "none" });
+		expect(again.outcomes).toEqual([]);
+	});
+
+	it("from/until bound the range; unknown refs and inverted ranges fail clearly", async () => {
+		const { engine, children } = makeSeqEngine(4);
+		const result = await engine.runSequence({ from: 2, until: 3, review: "none" });
+		expect(result.outcomes.map((o) => o.stepId)).toEqual(["s2", "s3"]);
+		expect(children).toHaveLength(2);
+
+		await expect(engine.runSequence({ from: "s9" })).rejects.toThrow('unknown step "s9"');
+		await expect(engine.runSequence({ from: 3, until: 2 })).rejects.toThrow("empty range");
+	});
+
+	it("review:parent runs exactly ONE step per call and reports the next step", async () => {
+		const { engine, plan } = makeSeqEngine(3);
+		const first = await engine.runSequence({ review: "parent" });
+		expect(first.outcomes).toHaveLength(1);
+		expect(first.single?.stepId).toBe("s1");
+		expect(first.single?.status).toBe("done");
+		expect(first.next).toBe("s2");
+
+		const second = await engine.runSequence({ review: "parent" });
+		expect(second.single?.stepId).toBe("s2");
+		expect(second.next).toBe("s3");
+
+		const third = await engine.runSequence({ review: "parent" });
+		expect(third.single?.stepId).toBe("s3");
+		expect(third.next).toBeUndefined();
+		expect(plan.getPlan()!.steps.every((s) => s.status === "done")).toBe(true);
+
+		const fourth = await engine.runSequence({ review: "parent" });
+		expect(fourth.outcomes).toEqual([]);
+		expect(fourth.single).toBeUndefined();
+	});
+
+	it("review:parent reports a failed step and its stoppedAt", async () => {
+		const { engine } = makeSeqEngine(2, { failChild: (i) => i === 0 });
+		const result = await engine.runSequence({ review: "parent" });
+		expect(result.single?.status).toBe("error");
+		expect(result.stoppedAt).toEqual({ stepId: "s1", reason: "error" });
+		expect(result.next).toBe("s2");
+	});
+
+	it("review:agent gates every worker: worker settles → reviewer child → next worker", async () => {
+		const { engine, children } = makeSeqEngine(2);
+		const result = await engine.runSequence({ review: "agent" });
+
+		// 2 workers + 2 reviewers, in strict alternation.
+		expect(children).toHaveLength(4);
+		expect(children[0].prompts[0]).toContain("# Subagent step 1/2");
+		expect(children[1].prompts[0]).toContain("# Review of substep 1/2");
+		expect(children[2].prompts[0]).toContain("# Subagent step 2/2");
+		expect(children[3].prompts[0]).toContain("# Review of substep 2/2");
+		// The reviewer sees the worker's report + verdict contract.
+		expect(children[1].prompts[0]).toContain("Fake final report.");
+		expect(children[1].prompts[0]).toContain("Verdict: pass");
+		expect(result.outcomes.map((o) => o.stepId)).toEqual(["s1", "s2"]);
+		for (const outcome of result.outcomes) {
+			expect(outcome.status).toBe("done");
+			expect(outcome.review?.status).toBe("done");
+			expect(outcome.review?.textPreview).toContain("Fake final report.");
+		}
+	});
+
+	it("review:agent persists a durable reviewer artifact per gated step", async () => {
+		const resultsDir = mkdtempSync(join(tmpdir(), "substeps-seq-results-"));
+		const { engine } = makeSeqEngine(2, { resultsDir });
+		const result = await engine.runSequence({ review: "agent" });
+
+		for (const outcome of result.outcomes) {
+			const path = outcome.review?.artifactPath;
+			expect(path).toBe(join(resultsDir, "seqsession", `${outcome.stepId}-review.md`));
+			expect(existsSync(path!)).toBe(true);
+			const content = readFileSync(path!, "utf8");
+			expect(content).toContain(`# Substeps review result: ${outcome.stepId}`);
+			expect(content).toContain("- review: true");
+			expect(content).toContain("Fake final report.");
+		}
+		// Worker artifacts and review artifacts coexist in the session dir.
+		const names = readdirSync(join(resultsDir, "seqsession")).sort();
+		expect(names).toEqual(["s1-1.md", "s1-review.md", "s2-1.md", "s2-review.md"]);
+	});
+
+	it("review:agent skips the reviewer when the worker failed, and stops the sequence", async () => {
+		const { engine, children } = makeSeqEngine(3, { failChild: (i) => i === 2 });
+		const result = await engine.runSequence({ review: "agent" });
+
+		// w1(0), r1(1), w2(2, fails) — no reviewer for the failed worker.
+		expect(children).toHaveLength(3);
+		expect(children[1].prompts[0]).toContain("# Review of substep 1/3");
+		expect(result.outcomes.map((o) => o.status)).toEqual(["done", "error"]);
+		expect(result.outcomes[0].review?.status).toBe("done");
+		expect(result.outcomes[1].review).toBeUndefined();
+		expect(result.stoppedAt).toEqual({ stepId: "s2", reason: "error" });
+	});
+
+	it("review:agent stops the sequence when a reviewer fails (gating)", async () => {
+		const { engine, children } = makeSeqEngine(3, { failChild: (i) => i === 1 });
+		const result = await engine.runSequence({ review: "agent" });
+
+		// w1(0), r1(1, fails) — s2/s3 never run.
+		expect(children).toHaveLength(2);
+		expect(result.outcomes).toHaveLength(1);
+		expect(result.outcomes[0].review?.status).toBe("error");
+		expect(result.stoppedAt).toEqual({ stepId: "s1", reason: "review" });
+	});
+
+	it("the single-active guard covers a sequence in flight", async () => {
+		const { engine } = makeSeqEngine(3, { autoRelease: false });
+		const step = engine.runStep(1);
+		await Promise.resolve(); // let the child spawn + gate stay pending
+		await expect(engine.runSequence({ review: "none" })).rejects.toThrow("still running");
+		// Release the gate so the run settles.
+		await engine.abortActive();
+		await step;
 	});
 });

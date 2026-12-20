@@ -55,7 +55,7 @@ export function startLiveWidget(engine: LiveWidgetEngine, ctx: Pick<ExtensionCon
 					unsubscribeEvents();
 					unsubscribeUpdates();
 				},
-			} as never;
+			};
 		},
 		{ placement: "belowEditor" },
 	);

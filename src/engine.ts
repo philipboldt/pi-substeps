@@ -16,6 +16,7 @@ import { idleTimeoutMs as configIdleTimeoutMs, stepMaxTurns as configStepMaxTurn
 import {
 	HANDOFF_TOTAL_CAP,
 	buildPlanOverview,
+	buildReviewPrompt,
 	buildStepPrompt,
 	expandTaskPlaceholders,
 	type HandoffMode,
@@ -36,6 +37,12 @@ const TOOL_ARGS_MAX = 600;
 
 /** Cap for the retry failure-feedback text in the prompt. */
 const RETRY_FEEDBACK_CAP = 2000;
+
+/** Cap for the per-step report preview inside a sequence result. */
+const SEQUENCE_PREVIEW_CAP = 600;
+
+/** How a substeps_run sequence gates each step (PLAN.md 1.6). */
+export type RunReviewMode = "none" | "parent" | "agent";
 
 /** Why a watchdog stopped a run (subagents-ex RunStop reasons). */
 export type WatchdogStopReason = "timeout" | "idle" | "max_turns";
@@ -107,6 +114,87 @@ export interface RunStepOptions {
 	maxTurns?: number;
 	/** Idle watchdog window in ms; any child event resets it (0 = off). */
 	idleTimeoutMs?: number;
+}
+
+/**
+ * Options for substeps_run (PLAN.md 1.6): the engine drives a range of steps
+ * itself, always exactly one child at a time (runStep's single-active guard
+ * stays the invariant; no parallelism, no DAG scheduling).
+ */
+export interface RunSequenceOptions {
+	/** First step to run (id or 1-based number). Default: the first non-done step. */
+	from?: string | number;
+	/** Last step to run (inclusive). Default: the last step of the plan. */
+	until?: string | number;
+	/**
+	 * How each step is gated: "none" = run the whole range, aggregate at the
+	 * end; "parent" = run ONE step (the next in range) and return to the parent
+	 * for review; "agent" = a reviewer child gates every worker step
+	 * (worker settles → reviewer runs → next worker).
+	 */
+	review?: RunReviewMode;
+	/** Extra context for the child of the FIRST step (like substeps_step context). */
+	context?: string;
+	/** External abort signal (e.g. the parent tool call's signal); stops the sequence. */
+	signal?: AbortSignal;
+	/** Per-run handoff mode override for worker steps. */
+	handoff?: HandoffMode;
+	/** Working directory for the children (also the agent-resolution root). */
+	cwd?: string;
+	/** Reviewer-child model override (review:"agent" only). */
+	reviewModel?: string;
+	/** Reviewer-child thinking override. */
+	reviewThinking?: StepThinkingLevel;
+	/** Reviewer-child tool allowlist; default the "review" kind default. */
+	reviewTools?: string[];
+	/** Hard timeout per worker run in seconds (0/undefined = off). */
+	timeoutSec?: number;
+	/** Turn budget per worker run (0/undefined = off). */
+	maxTurns?: number;
+	/** Idle watchdog window per worker run in ms (0 = off). */
+	idleTimeoutMs?: number;
+}
+
+/** The reviewer gate's outcome for one worker step (review:"agent"). */
+export interface SequenceReviewOutcome {
+	status: "done" | "error" | "aborted";
+	durationMs: number;
+	/** Capped preview of the review report. */
+	textPreview: string;
+	/** Durable reviewer artifact (<results>/<session>/<stepId>-review.md), when the engine has a resultsDir. */
+	artifactPath?: string;
+	error?: string;
+}
+
+/** One settled worker step inside a sequence result. */
+export interface SequenceStepOutcome {
+	stepId: string;
+	stepTitle: string;
+	status: "done" | "error" | "aborted";
+	durationMs: number;
+	attempt?: number;
+	stopReason?: WatchdogStopReason;
+	error?: string;
+	artifactPath?: string;
+	/** Capped preview of the worker's final report. */
+	textPreview: string;
+	/** Present only in review:"agent" mode. */
+	review?: SequenceReviewOutcome;
+}
+
+export interface SequenceResult {
+	/** The gate mode this run used. */
+	review: RunReviewMode;
+	/** Steps run in this call, in order (empty when the range had nothing to do). */
+	outcomes: SequenceStepOutcome[];
+	/** Sum of the run durations of all outcomes. */
+	totalDurationMs: number;
+	/** Set when the sequence stopped before reaching `until`. */
+	stoppedAt?: { stepId: string; reason: "error" | "aborted" | "review" };
+	/** review:"parent" only: the full StepResult of the single step that ran. */
+	single?: StepResult;
+	/** review:"parent" only: the next non-done step in range to run, when any. */
+	next?: string;
 }
 
 export interface StepEngineDeps {
@@ -331,7 +419,7 @@ export class StepEngine {
 				this.#recordActivity(handle, event);
 				if (debugSink) {
 					try {
-						debugSink(`[substeps] ${describeChildEvent(event as never)}`);
+						debugSink(`[substeps] ${describeChildEvent(event)}`);
 					} catch {
 						/* debug sink must never break the run */
 					}
@@ -392,6 +480,232 @@ export class StepEngine {
 			unsubscribe?.();
 			if (idleTimer) clearTimeout(idleTimer);
 			if (hardTimer) clearTimeout(hardTimer);
+			options.signal?.removeEventListener("abort", onAbort);
+			child?.dispose();
+			this.#activeChild = undefined;
+			this.#active = undefined;
+			this.#emit();
+		}
+	}
+
+	/**
+	 * Auto-advance loop (PLAN.md 1.6): the engine drives a range of steps
+	 * itself, always exactly one child at a time. "parent" runs one step per
+	 * call (the next in range) for parent review; "none" runs the whole range
+	 * and stops on the first error/abort; "agent" additionally runs a reviewer
+	 * child after every settled worker step (worker → reviewer → next worker).
+	 */
+	async runSequence(options: RunSequenceOptions = {}): Promise<SequenceResult> {
+		const plan = this.#deps.plan;
+		const storePlan = plan.getPlan();
+		if (!storePlan) throw new Error("No plan set. Use the substeps_plan tool first.");
+		if (this.#active) {
+			throw new Error(
+				`Step "${this.#active.stepId}" (${this.#active.stepTitle}) is still running. Only one subagent runs at a time — wait for it, or interrupt it.`,
+			);
+		}
+		const review = options.review ?? "none";
+
+		// Range resolution: explicit from/until win; the default `from` is the
+		// first non-done step (so a resumed run skips settled steps).
+		const steps = storePlan.steps;
+		const resolveRef = (ref: string | number, which: "from" | "until"): PlanStep => {
+			const step = plan.step(ref);
+			if (!step) {
+				throw new Error(`substeps_run ${which}: unknown step "${ref}". Use substeps_status to list steps.`);
+			}
+			return step;
+		};
+		const firstNonDone = steps.findIndex((s) => s.status !== "done");
+		const fromIndex = options.from != null ? plan.stepIndex(resolveRef(options.from, "from").id) : Math.max(0, firstNonDone);
+		const untilIndex = options.until != null ? plan.stepIndex(resolveRef(options.until, "until").id) : steps.length - 1;
+		// Default `from` with everything done → nothing to run (empty range).
+		if (options.from == null && firstNonDone === -1) {
+			return { review, outcomes: [], totalDurationMs: 0 };
+		}
+		if (untilIndex < fromIndex) {
+			throw new Error(
+				`substeps_run: empty range — from "${options.from}" (${steps[fromIndex]?.id ?? "?"}) comes after until "${options.until}" (${steps[untilIndex]?.id ?? "?"}).`,
+			);
+		}
+		const range = steps.slice(fromIndex, untilIndex + 1);
+
+		const workerOptions = (context?: string): RunStepOptions => ({
+			...(context ? { context } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
+			...(options.handoff ? { handoff: options.handoff } : {}),
+			...(options.cwd ? { cwd: options.cwd } : {}),
+			...(options.timeoutSec != null ? { timeoutSec: options.timeoutSec } : {}),
+			...(options.maxTurns != null ? { maxTurns: options.maxTurns } : {}),
+			...(options.idleTimeoutMs != null ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
+		});
+		const toOutcome = (result: StepResult): SequenceStepOutcome => ({
+			stepId: result.stepId,
+			stepTitle: result.stepTitle,
+			status: result.status,
+			durationMs: result.durationMs,
+			...(result.attempt != null ? { attempt: result.attempt } : {}),
+			...(result.stopReason ? { stopReason: result.stopReason } : {}),
+			...(result.error ? { error: result.error } : {}),
+			...(result.artifactPath ? { artifactPath: result.artifactPath } : {}),
+			textPreview: this.#preview(result.text),
+		});
+
+		// --- review: "parent" — one step per call, back to the parent ---------
+		if (review === "parent") {
+			const target = options.from != null ? range[0] : range.find((s) => s.status !== "done");
+			if (!target) {
+				return { review, outcomes: [], totalDurationMs: 0 };
+			}
+			const result = await this.runStep(target.id, workerOptions(options.context));
+			const nextStep = range.find((s) => s.id !== target.id && s.status !== "done");
+			const outcome = toOutcome(result);
+			return {
+				review,
+				outcomes: [outcome],
+				totalDurationMs: outcome.durationMs,
+				single: result,
+				...(result.status !== "done" ? { stoppedAt: { stepId: result.stepId, reason: result.status === "aborted" ? "aborted" : "error" } } : {}),
+				...(nextStep ? { next: nextStep.id } : {}),
+			};
+		}
+
+		// --- review: "none" | "agent" — drive the whole range -----------------
+		const outcomes: SequenceStepOutcome[] = [];
+		let total = 0;
+		let stoppedAt: SequenceResult["stoppedAt"];
+		for (const [i, step] of range.entries()) {
+			if (options.signal?.aborted) {
+				stoppedAt = { stepId: step.id, reason: "aborted" };
+				break;
+			}
+			const result = await this.runStep(step.id, workerOptions(i === 0 ? options.context : undefined));
+			total += result.durationMs;
+			const outcome = toOutcome(result);
+			if (review === "agent" && result.status === "done") {
+				const gate = await this.#runReviewer(step, result, options);
+				total += gate.durationMs;
+				outcome.review = gate;
+				outcomes.push(outcome);
+				if (gate.status !== "done") {
+					stoppedAt = { stepId: step.id, reason: "review" };
+					break;
+				}
+				continue;
+			}
+			outcomes.push(outcome);
+			if (result.status !== "done") {
+				stoppedAt = { stepId: result.stepId, reason: result.status === "aborted" ? "aborted" : "error" };
+				break;
+			}
+		}
+		return {
+			review,
+			outcomes,
+			totalDurationMs: total,
+			...(stoppedAt ? { stoppedAt } : {}),
+		};
+	}
+
+	/** Capped single-paragraph preview for sequence outcomes. */
+	#preview(text: string | undefined): string {
+		const flat = (text ?? "").replace(/\s+/g, " ").trim();
+		if (!flat) return "(no final report)";
+		return flat.length <= SEQUENCE_PREVIEW_CAP ? flat : `${flat.slice(0, SEQUENCE_PREVIEW_CAP - 1)}…`;
+	}
+
+	/**
+	 * Reviewer gate for one settled worker step (runSequence review:"agent"):
+	 * a fresh child with the review prompt (worker report + task + goal) and
+	 * the "review" kind's default toolset. Not a plan step: no plan mutation —
+	 * the report lives in the sequence outcome and, when the engine has a
+	 * resultsDir, as a durable <stepId>-review.md artifact. Live visibility
+	 * works like any run (the handle is published as active/last).
+	 */
+	async #runReviewer(step: PlanStep, workerResult: StepResult, options: RunSequenceOptions): Promise<SequenceReviewOutcome> {
+		const plan = this.#deps.plan;
+		const storePlan = plan.getPlan()!;
+		const index = plan.stepIndex(step.id);
+		const startedAt = Date.now();
+		const handle: RunHandle = {
+			stepId: step.id,
+			stepTitle: `${step.title} (review)`,
+			task: `Review of step ${step.id}`,
+			status: "running",
+			activities: [],
+			startedAt,
+			revision: 0,
+		};
+		this.#active = handle;
+		this.#last = handle;
+		this.#emit();
+
+		let child: import("./child/types.ts").ChildHandle | undefined;
+		let unsubscribe: (() => void) | undefined;
+		let aborted = false;
+		const onAbort = (): void => {
+			aborted = true;
+			void this.#activeChild?.abort().catch(() => {});
+		};
+		if (options.signal) {
+			if (options.signal.aborted) onAbort();
+			else options.signal.addEventListener("abort", onAbort, { once: true });
+		}
+
+		try {
+			const prompt = buildReviewPrompt({
+				goal: storePlan.goal,
+				stepTitle: step.title,
+				stepTask: step.task,
+				stepNumber: index + 1,
+				stepCount: storePlan.steps.length,
+				planOverview: buildPlanOverview(storePlan.steps),
+				report: workerResult.text,
+			});
+			this.#addActivity(handle, "note", `Review prompt sent (${prompt.length} chars)`);
+
+			child = await this.#createChild({
+				cwd: options.cwd ?? this.#deps.cwd,
+				model: options.reviewModel ?? this.#deps.model,
+				thinkingLevel: options.reviewThinking ?? this.#deps.thinkingLevel,
+				tools: options.reviewTools ?? kindDefaultTools("review"),
+				handoff: options.handoff ?? this.#deps.handoffMode ?? "deps",
+			});
+			this.#activeChild = child;
+			if (typeof child.pid === "number") handle.childPid = child.pid;
+			unsubscribe = child.subscribe((event) => this.#recordActivity(handle, event));
+
+			await child.prompt(prompt);
+
+			const text = child.getLastAssistantText() ?? "";
+			handle.finalText = text;
+			const status: "done" | "aborted" = aborted ? "aborted" : "done";
+			handle.status = status;
+			this.#addActivity(handle, "note", status === "aborted" ? "Review aborted" : "Review finished");
+			handle.endedAt = Date.now();
+			this.#emit();
+			return {
+				status,
+				durationMs: handle.endedAt - startedAt,
+				textPreview: this.#preview(text),
+				...this.#writeReviewArtifact(step, handle),
+			};
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			handle.status = aborted ? "aborted" : "error";
+			handle.error = message;
+			this.#addActivity(handle, "note", `Review ${handle.status}: ${message}`);
+			handle.endedAt = Date.now();
+			this.#emit();
+			return {
+				status: handle.status,
+				durationMs: handle.endedAt - startedAt,
+				textPreview: this.#preview(handle.finalText),
+				...this.#writeReviewArtifact(step, handle),
+				error: message,
+			};
+		} finally {
+			unsubscribe?.();
 			options.signal?.removeEventListener("abort", onAbort);
 			child?.dispose();
 			this.#activeChild = undefined;
@@ -464,7 +778,8 @@ export class StepEngine {
 	}
 
 	/** Persist the settled step as a durable result artifact (best-effort). */
-	#writeArtifact(handle: RunHandle): string | undefined {		const resultsDir = this.#deps.resultsDir;
+	#writeArtifact(handle: RunHandle): string | undefined {
+		const resultsDir = this.#deps.resultsDir;
 		if (!resultsDir) return undefined;
 		const attempt = this.#deps.plan.step(handle.stepId)?.attempts ?? 1;
 		return writeResultArtifact({
@@ -482,6 +797,29 @@ export class StepEngine {
 			error: handle.error,
 			activities: handle.activities,
 		});
+	}
+
+	/** Persist a settled reviewer gate as <stepId>-review.md (best-effort). */
+	#writeReviewArtifact(step: PlanStep, handle: RunHandle): { artifactPath?: string } {
+		const resultsDir = this.#deps.resultsDir;
+		if (!resultsDir) return {};
+		const artifactPath = writeResultArtifact({
+			resultsDir,
+			sessionId: this.#deps.getSessionId?.() ?? "current",
+			stepId: step.id,
+			stepTitle: handle.stepTitle,
+			task: handle.task,
+			attempt: 1,
+			status: handle.status,
+			startedAt: handle.startedAt,
+			endedAt: handle.endedAt,
+			childPid: handle.childPid,
+			text: handle.finalText ?? "",
+			error: handle.error,
+			activities: handle.activities,
+			review: true,
+		});
+		return artifactPath ? { artifactPath } : {};
 	}
 
 	/**

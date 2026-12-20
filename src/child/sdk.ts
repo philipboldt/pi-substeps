@@ -16,6 +16,9 @@ export const sdkChildFactory: ChildFactory = async (options) => {
 	const { session } = await createAgentSession({
 		cwd: options.cwd,
 		sessionManager: SessionManager.inMemory(),
+		// options.model is the engine's opaque model spec (string ref from plan/
+		// tool params, or pi Model); createAgentSession wants Model | undefined
+		// and pi resolves string refs internally. The only untyped seam left.
 		model: options.model as never,
 		thinkingLevel: options.thinkingLevel,
 		tools: options.tools,
