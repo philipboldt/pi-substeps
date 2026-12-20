@@ -71,3 +71,17 @@ export const DEFAULT_PROGRESS_MAX_LINES = 120;
 export function progressMaxLines(env: Record<string, string | undefined> = process.env): number {
 	return envPositiveInt(env, "PI_SUBSTEPS_PROGRESS_MAX_LINES", DEFAULT_PROGRESS_MAX_LINES);
 }
+
+/**
+ * Normalise the `watch` tool param before the mode switch. The parent model
+ * sometimes serialises booleans as strings ("False"/"True" seen in driver
+ * sessions): coerce those, keep anything else as-is.
+ */
+export function coerceWatchValue(value: unknown): "auto" | "overlay" | "window" | boolean {
+	if (typeof value === "string") {
+		const lowered = value.trim().toLowerCase();
+		if (lowered === "false") return false;
+		if (lowered === "true") return true;
+	}
+	return value as "auto" | "overlay" | "window" | boolean;
+}

@@ -1,0 +1,15 @@
+/**
+ * Shared dependency bag for the substeps tool factories (the former
+ * extension.ts closure): plan store, step engine, and the plan persistence
+ * hook. Each tool factory receives this and builds its own ToolDefinition.
+ */
+
+import type { StepEngine } from "../engine.ts";
+import type { Plan, PlanStore } from "../plan.ts";
+
+export interface SubstepsToolContext {
+	plan: PlanStore;
+	engine: StepEngine;
+	/** Persist a plan snapshot as a session entry (best-effort). */
+	persist: (planObject: Plan) => void;
+}

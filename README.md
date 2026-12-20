@@ -79,7 +79,7 @@ of truth; the channel is pure observability.
 ## Commands & shortcuts
 
 - `/substeps` — status overview
-- `/substeps watch` (or **ctrl+w**) — live overlay of the running/last subagent: streamed
+- `/substeps watch` (or **alt+w**) — live overlay of the running/last subagent: streamed
   text, tool calls, final report. `↑/↓` scroll, `End` follows the tail, `Esc/q` closes.
 - `/substeps clear` — clear the plan
 
@@ -109,7 +109,7 @@ Structure:
 
 ```
 src/
-├── extension.ts   # pi entry: tools, /substeps command, ctrl+w, viewer wiring
+├── extension.ts   # pi entry: tools, /substeps command, alt+w, viewer wiring
 ├── engine.ts      # StepEngine: single-active guard, activity log, results
 ├── child.ts       # ChildFactory boundary + SDK default (dynamic import)
 ├── plan.ts        # PlanStore: pure plan/step state
