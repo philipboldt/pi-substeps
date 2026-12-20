@@ -83,8 +83,10 @@ of truth; the channel is pure observability.
   text, tool calls, final report. `↑/↓` scroll, `End` follows the tail, `Esc/q` closes.
 - `/substeps clear` — clear the plan
 
-The watch overlay opens automatically while a step runs (TUI mode); set `watch: false` to
-skip it.
+While a step runs, the live trace appears **below the editor** (TUI, `watch: "auto"`);
+the overlay above is for explicit inspection (`/substeps watch`, **alt+w**, or
+`watch: "overlay"`), and `watch: "window"` mirrors the stream into a separate terminal
+window. `watch: false` skips live visibility entirely.
 
 ## Persistence
 

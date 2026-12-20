@@ -1,7 +1,7 @@
 /**
  * substeps_step tool: runs one plan step with a fresh subagent (clean
- * context). Owns the watch-mode switch (none/overlay/window), the live
- * widget, the progress emitter, and the live result rendering.
+ * context). Owns the watch-mode switch (none/widget/overlay/window), the
+ * live widget, the progress emitter, and the live result rendering.
  */
 
 import { defineTool } from "@earendil-works/pi-coding-agent";
@@ -38,7 +38,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			watch: Type.Optional(
 				Type.Union(
 					[Type.Literal("auto"), Type.Literal("overlay"), Type.Literal("window"), Type.Boolean(), Type.String()],
-					{ description: "Visibility during the step: 'auto' (overlay in TUI), 'overlay' (in-TUI live overlay), 'window' (new terminal window via wt), false (none). Default 'auto'. String forms like 'false'/'true' are coerced." },
+					{ description: "Visibility during the step: 'auto' (live trace below the editor in TUI, none in RPC), 'overlay' (in-TUI live overlay), 'window' (new terminal window via wt), false (none). Default 'auto'. String forms like 'false'/'true' are coerced." },
 				),
 			),
 		}),
@@ -48,21 +48,24 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			}
 
 			const w = coerceWatchValue(params.watch ?? "auto");
+			// One live surface per step, never two: in TUI 'auto' renders the
+			// trace below the editor (the widget); the overlay is reserved for
+			// explicit requests (/substeps watch, alt+w, watch:'overlay').
 			const mode =
 				w === false ? "none" :
 				w === "window" ? "window" :
 				w === "overlay" ? "overlay" :
-				ctx.mode === "tui" ? "overlay" : "none";
+				ctx.mode === "tui" ? "widget" : "none";
 
 			// Live visibility while the step runs.
-			if (ctx.mode === "tui" && mode !== "none") startLiveWidget(engine, ctx);
+			if (mode === "widget") startLiveWidget(engine, ctx);
 			let eventSink: ((line: string) => void) | undefined;
 			if (mode === "window") {
 				eventSink = openWatcherWindow(ctx);
 			} else if (mode === "overlay") {
 				ctx.ui.notify("Substep running — live watch overlay open (↑/↓ scroll, Esc/q close)", "info");
 				openViewer(engine, plan, ctx);
-			} else {
+			} else if (mode === "none") {
 				ctx.ui.notify("Substep running (no live watch)", "info");
 			}
 
