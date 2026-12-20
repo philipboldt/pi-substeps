@@ -154,6 +154,23 @@ describe("handoff section (Results of previous steps)", () => {
 	});
 });
 
+describe("retry feedback section", () => {
+	it("includes the previous failure and its reason", () => {
+		const prompt = buildStepPrompt(
+			basePrompt({ retryFeedback: { attempt: 1, reason: "model exploded" } }),
+		);
+		expect(prompt).toContain("## Previous attempt (attempt 1 failed)");
+		expect(prompt).toContain("A previous attempt failed with:");
+		expect(prompt).toContain("model exploded");
+		expect(prompt).toContain("do not repeat completed side effects");
+	});
+
+	it("is omitted when there is no retryFeedback", () => {
+		const prompt = buildStepPrompt(basePrompt());
+		expect(prompt).not.toContain("A previous attempt failed with:");
+	});
+});
+
 describe("expandTaskPlaceholders", () => {
 	it("replaces {previous} and {steps.sN}/{steps.N}", () => {
 		const resolved: string[] = [];

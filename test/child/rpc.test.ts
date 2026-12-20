@@ -84,7 +84,7 @@ describe("rpcChildFactory", () => {
 		expect(args).toContain("rpc");
 		expect(args).toContain("--no-session");
 		expect(args).toContain("--exclude-tools");
-		expect(args[args.indexOf("--exclude-tools") + 1]).toBe("substeps_plan,substeps_status,substeps_step,substeps_result");
+		expect(args[args.indexOf("--exclude-tools") + 1]).toBe("substeps_plan,substeps_status,substeps_step,substeps_result,substeps_steer");
 		expect(options.windowsHide).toBe(true);
 		expect(options.detached).toBe(true);
 		expect(options.stdio).toEqual(["pipe", "pipe", "pipe"]);
@@ -123,6 +123,28 @@ describe("rpcChildFactory", () => {
 		fake.emitLine({ type: "agent_started" });
 		fake.emitLine({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "he" } });
 		fake.emitLine({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "llo" } });
+		fake.emitLine({ type: "agent_settled" });
+		await run;
+
+		child.dispose();
+		rmSync(runsDir, { recursive: true, force: true });
+	});
+
+	it("steer writes an NDJSON steer line to stdin while the run is active", async () => {
+		const { factory, children, runsDir } = makeFactory();
+		const child = await factory({});
+		const fake = children[0];
+
+		const run = child.prompt("do the thing");
+		expect(child.steer).toBeTypeOf("function");
+		await child.steer!("wrap up and report now");
+
+		expect(fake.stdin.writes).toHaveLength(2);
+		const steer = JSON.parse(fake.stdin.writes[1]);
+		expect(steer.type).toBe("steer");
+		expect(steer.message).toBe("wrap up and report now");
+		expect(typeof steer.id).toBe("string");
+
 		fake.emitLine({ type: "agent_settled" });
 		await run;
 

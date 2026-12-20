@@ -18,6 +18,12 @@ export interface ChildHandle {
 	/** Send the step prompt; resolves when the run finishes. */
 	prompt(text: string): Promise<void>;
 	abort(): Promise<void>;
+	/**
+	 * Deliver a steering message while the run is active (substeps_steer).
+	 * Optional: factories whose backend cannot steer omit it; the engine then
+	 * reports a clear error instead.
+	 */
+	steer?(message: string): Promise<void>;
 	getLastAssistantText(): string | undefined;
 	subscribe(listener: (event: ChildEvent) => void): () => void;
 	dispose(): void;
@@ -40,4 +46,4 @@ export interface CreateChildOptions {
 export type ChildFactory = (options: CreateChildOptions) => Promise<ChildHandle>;
 
 /** Tools this extension registers; children get them excluded to avoid recursion. */
-export const SUBSTEPS_TOOL_NAMES = ["substeps_plan", "substeps_status", "substeps_step", "substeps_result"];
+export const SUBSTEPS_TOOL_NAMES = ["substeps_plan", "substeps_status", "substeps_step", "substeps_result", "substeps_steer"];

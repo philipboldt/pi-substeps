@@ -27,6 +27,7 @@ import { createSubstepsPlanTool } from "./tools/plan.ts";
 import { createSubstepsResultTool } from "./tools/result.ts";
 import { createSubstepsStatusTool } from "./tools/status.ts";
 import { createSubstepsStepTool } from "./tools/step.ts";
+import { createSubstepsSteerTool } from "./tools/steer.ts";
 import { renderStatus } from "./ui/render.ts";
 import { openViewer } from "./ui/viewer.ts";
 
@@ -66,6 +67,12 @@ export interface SubstepsExtensionOptions {
 	sessionId?: string;
 	/** Default handoff mode for step prompts (tests); default "deps". */
 	handoffMode?: HandoffMode;
+	/** Per-step hard timeout in seconds (tests); default config stepTimeoutSec() (off). */
+	timeoutSec?: number;
+	/** Per-step turn budget (tests); default config stepMaxTurns() (off). */
+	maxTurns?: number;
+	/** Idle watchdog window in ms (tests); default config idleTimeoutMs() (10 min). */
+	idleTimeoutMs?: number;
 }
 
 export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExtensionOptions = {}): void {
@@ -80,6 +87,9 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 		resultsDir: resolvedResultsDir,
 		getSessionId,
 		handoffMode: options.handoffMode,
+		...(options.timeoutSec != null ? { timeoutSec: options.timeoutSec } : {}),
+		...(options.maxTurns != null ? { maxTurns: options.maxTurns } : {}),
+		...(options.idleTimeoutMs != null ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
 		onPlanChanged: (store) => {
 			try {
 				pi.appendEntry(PLAN_ENTRY_TYPE, store.toJSON());
@@ -103,6 +113,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 	pi.registerTool(createSubstepsPlanTool({ plan, engine, persist }) as never);
 	pi.registerTool(createSubstepsStatusTool({ plan, engine, persist }) as never);
 	pi.registerTool(createSubstepsStepTool({ plan, engine, persist }) as never);
+	pi.registerTool(createSubstepsSteerTool({ plan, engine, persist }) as never);
 	pi.registerTool(createSubstepsResultTool({ plan, engine, persist, resultsDir: resolvedResultsDir, getSessionId }) as never);
 
 	// --- /substeps command ---------------------------------------------------

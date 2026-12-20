@@ -33,7 +33,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 		name: "substeps_step",
 		label: "Substeps: run step",
 		description:
-			"Run one plan step with a fresh subagent (clean context). Only one step runs at a time. Returns the subagent's final report. Review it, then run the next step. Optional context is passed to the subagent (e.g. notes from earlier steps).",
+			"Run one plan step with a fresh subagent (clean context). Only one step runs at a time. Returns the subagent's final report. Review it, then run the next step. Optional context is passed to the subagent (e.g. notes from earlier steps). On a failed step, retry: true re-runs it with the previous failure appended as feedback (max 3 attempts).",
 		parameters: Type.Object({
 			step: Type.Union([Type.Number(), Type.String()], { description: "Step id (s1, s2, ...) or number (1-based index)" }),
 			task: Type.Optional(Type.String({ description: "Override the step's task text" })),
@@ -43,6 +43,9 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					[Type.Literal("all"), Type.Literal("deps"), Type.Literal("none")],
 					{ description: "Which earlier step reports the prompt carries automatically: 'deps' (the step's dependsOn; default), 'all' (every settled step before this one), 'none'." },
 				),
+			),
+			retry: Type.Optional(
+				Type.Boolean({ description: "Re-run a failed step: the previous error/report is appended to the prompt as failure feedback. Max 3 attempts per step." }),
 			),			watch: Type.Optional(
 				Type.Union(
 					[Type.Literal("auto"), Type.Literal("overlay"), Type.Boolean(), Type.String()],
@@ -126,6 +129,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					signal,
 					cwd: ctx.cwd,
 					...(params.handoff ? { handoff: params.handoff } : {}),
+					...(params.retry ? { retry: true } : {}),
 				});
 			} finally {
 				if (tick) clearInterval(tick);
@@ -143,6 +147,8 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					durationMs: result.durationMs,
 					activityCount: result.activities.length,
 					...(result.childPid != null ? { pid: result.childPid } : {}),
+					...(result.attempt != null ? { attempt: result.attempt } : {}),
+					...(result.stopReason ? { stopReason: result.stopReason } : {}),
 					activities: result.activities.slice(-ACTIVITY_TRACE_LIMIT).map(({ kind, label }) => ({ kind, label })),
 				},
 			};
@@ -154,6 +160,8 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				status?: string;
 				durationMs?: number;
 				pid?: number;
+				attempt?: number;
+				stopReason?: string;
 				activityCount?: number;
 				inlineLive?: boolean;
 				activities?: Array<{ kind: string; label: string }>;
@@ -179,6 +187,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				...(details.stepTitle ? [details.stepTitle] : []),
 				status,
 				formatDuration(details.durationMs ?? 0),
+				...(details.attempt != null && details.attempt > 1 ? [`attempt ${details.attempt}`] : []),
 				...(!showActivities && totalActivities > 0 ? [`${totalActivities} ${totalActivities === 1 ? "item" : "items"}`] : []),
 				...(details.pid != null ? [`pid ${details.pid}`] : []),
 			];

@@ -33,6 +33,12 @@ export interface StepPrompt {
 	parentContext?: string;
 	/** Reports of the steps this step depends on (automatic handoff). */
 	previousResults?: HandoffSection[];
+	/**
+	 * Retry with failure feedback (substeps-ex pattern): a previous attempt of
+	 * this step failed; the prompt carries its error/report as context so the
+	 * fresh child can pick up where it left off.
+	 */
+	retryFeedback?: { attempt: number; reason: string };
 }
 
 export function buildStepPrompt(prompt: StepPrompt): string {
@@ -52,6 +58,19 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 
 	if (prompt.parentContext && prompt.parentContext.trim().length > 0) {
 		parts.push("", "## Context from the orchestrator", prompt.parentContext.trim());
+	}
+
+	if (prompt.retryFeedback) {
+		parts.push(
+			"",
+			`## Previous attempt (attempt ${prompt.retryFeedback.attempt} failed)`,
+			"",
+			"A previous attempt failed with:",
+			"",
+			prompt.retryFeedback.reason,
+			"",
+			"Inspect the workspace and pick up where it left off — do not repeat completed side effects.",
+		);
 	}
 
 	const sections = (prompt.previousResults ?? []).filter((section) => section.text.trim().length > 0);

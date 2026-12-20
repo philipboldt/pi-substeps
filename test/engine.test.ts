@@ -1,10 +1,11 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChildEvent, ChildFactory, ChildHandle } from "../src/child/types.ts";
 import { StepEngine } from "../src/engine.ts";
-import { PlanStore } from "../src/plan.ts";
+import { MAX_STEP_ATTEMPTS, PlanStore } from "../src/plan.ts";
+import { DEFAULT_IDLE_TIMEOUT_MS } from "../src/config.ts";
 import { HANDOFF_TOTAL_CAP } from "../src/prompt.ts";
 
 /** Fake child: records prompts, emits scripted events, returns canned text. */
@@ -13,6 +14,8 @@ class FakeChild implements ChildHandle {
 	aborted = 0;
 	disposed = 0;
 	text = "Fake final report.";
+	/** Steering messages delivered via steer() (substeps_steer). */
+	steers: string[] = [];
 	/** Set to simulate a managed child process exposing its OS pid. */
 	pid?: number;
 	#listeners = new Set<(event: ChildEvent) => void>();
@@ -45,6 +48,10 @@ class FakeChild implements ChildHandle {
 		this.#release();
 	}
 
+	async steer(message: string): Promise<void> {
+		this.steers.push(message);
+	}
+
 	getLastAssistantText(): string | undefined {
 		return this.text;
 	}
@@ -68,7 +75,11 @@ class FakeChild implements ChildHandle {
 	}
 }
 
-function makeEngine(opts?: { autoRelease?: boolean; script?: (emit: (e: ChildEvent) => void) => void }) {
+function makeEngine(opts?: {
+	autoRelease?: boolean;
+	script?: (emit: (e: ChildEvent) => void) => void;
+	engineDeps?: ConstructorParameters<typeof StepEngine>[0];
+}) {
 	const plan = new PlanStore();
 	plan.setPlan("Goal", [
 		{ title: "Step one", task: "Do the first thing" },
@@ -83,7 +94,9 @@ function makeEngine(opts?: { autoRelease?: boolean; script?: (emit: (e: ChildEve
 		lastChild = child;
 		return child;
 	};
-	const engine = new StepEngine({ plan, createChild });
+	// engineDeps may carry a `plan` for type completeness; the store built here always wins.
+	const { plan: _ignoredPlan, ...restDeps } = opts?.engineDeps ?? {};
+	const engine = new StepEngine({ plan, createChild, ...restDeps });
 	return { engine, plan, children, lastChild: () => lastChild };
 }
 
@@ -294,7 +307,10 @@ async function vi_waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<v
 	const start = Date.now();
 	while (!predicate()) {
 		if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out");
-		await new Promise((resolve) => setTimeout(resolve, 1));
+		// Under fake timers (watchdog tests) plain setTimeout never fires: pump
+		// the clock in 1 ms steps instead, which also flushes microtasks.
+		if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(1);
+		else await new Promise((resolve) => setTimeout(resolve, 1));
 	}
 }
 describe("StepEngine.onEvent", () => {
@@ -471,5 +487,217 @@ describe("automatic context handoff", () => {
 		expect(prompt).toContain("truncated — full report: substeps_result");
 		expect(prompt).toContain("L".repeat(HANDOFF_TOTAL_CAP));
 		expect(prompt).not.toContain("L".repeat(HANDOFF_TOTAL_CAP + 1));
+	});
+});
+
+describe("retry with failure feedback", () => {
+	it("re-runs a failed step with the previous error as prompt feedback", async () => {
+		const { engine, plan, children } = makeEngine({ autoRelease: false });
+		const first = engine.runStep(1);
+		await vi_waitFor(() => children.length === 1);
+		children[0].failWith = new Error("model exploded");
+		children[0].release();
+		const failed = await first;
+		expect(failed.status).toBe("error");
+		expect(failed.attempt).toBe(1);
+		expect(plan.step("s1")!.attempts).toBe(1);
+
+		const retried = engine.runStep(1, { retry: true });
+		await vi_waitFor(() => children.length === 2);
+		children[1].release();
+		const result = await retried;
+
+		expect(result.status).toBe("done");
+		expect(result.attempt).toBe(2);
+		expect(plan.step("s1")!.attempts).toBe(2);
+		const prompt = children[1].prompts[0];
+		expect(prompt).toContain("A previous attempt failed with:");
+		expect(prompt).toContain("model exploded");
+		expect(prompt).toContain("do not repeat completed side effects");
+	});
+
+	it("refuses retry when the step never failed", async () => {
+		const { engine, children } = makeEngine();
+		await engine.runStep(1); // done
+		await expect(engine.runStep(1, { retry: true })).rejects.toThrow(/not retryable/);
+		expect(children.length).toBe(1);
+	});
+
+	it("caps attempts at MAX_STEP_ATTEMPTS", async () => {
+		const { engine, plan, children } = makeEngine({ autoRelease: false });
+		// Three failing attempts: 1 normal + 2 retries.
+		for (let i = 0; i < MAX_STEP_ATTEMPTS; i++) {
+			const run = engine.runStep(1, i > 0 ? { retry: true } : {});
+			await vi_waitFor(() => children.length === i + 1);
+			children[i].failWith = new Error(`boom ${i + 1}`);
+			children[i].release();
+			expect((await run).status).toBe("error");
+		}
+		expect(plan.step("s1")!.attempts).toBe(MAX_STEP_ATTEMPTS);
+		await expect(engine.runStep(1, { retry: true })).rejects.toThrow(new RegExp(`already used ${MAX_STEP_ATTEMPTS} of ${MAX_STEP_ATTEMPTS} attempts`));
+		expect(children.length).toBe(MAX_STEP_ATTEMPTS);
+	});
+
+	it("falls back to the stored report when no error was recorded (aborted retry)", async () => {
+		const { engine, children } = makeEngine({ autoRelease: false });
+		const run = engine.runStep(1);
+		await vi_waitFor(() => children.length === 1);
+		children[0].release(); // settles normally → done
+		await run;
+		// Force a failed retryable state: abort via signal on the next run.
+		const controller = new AbortController();
+		const second = engine.runStep(1, { signal: controller.signal });
+		await vi_waitFor(() => children.length === 2);
+		controller.abort();
+		await vi_waitFor(() => children[1].aborted > 0);
+		children[1].release();
+		expect((await second).status).toBe("aborted");
+
+		const third = engine.runStep(1, { retry: true });
+		await vi_waitFor(() => children.length === 3);
+		children[2].release();
+		await third;
+		const prompt = children[2].prompts[0];
+		expect(prompt).toContain("A previous attempt failed with:");
+		expect(prompt).toContain(children[1].getLastAssistantText() ?? "");
+	});
+});
+
+describe("watchdog + limits", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("idle watchdog aborts after the window without child events", async () => {
+		vi.useFakeTimers();
+		const { engine, plan, children } = makeEngine({ autoRelease: false });
+		const run = engine.runStep(1);
+		await vi.waitFor(() => expect(children.length).toBe(1));
+
+		await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_TIMEOUT_MS / 2);
+		expect(engine.active?.status).toBe("running");
+		await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_TIMEOUT_MS + 1000);
+
+		expect(children[0].aborted).toBe(1);
+		expect((await run).status).toBe("aborted");
+		expect(plan.step("s1")!.status).toBe("aborted");
+	});
+
+	it("records the watchdog note activity and stopReason", async () => {
+		vi.useFakeTimers();
+		const { engine, children } = makeEngine({ autoRelease: false });
+		const run = engine.runStep(1);
+		await vi.waitFor(() => expect(children.length).toBe(1));
+		await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_TIMEOUT_MS + 1000);
+		const result = await run;
+		expect(result.status).toBe("aborted");
+		expect(result.stopReason).toBe("idle");
+		expect(result.activities.some((a) => a.kind === "note" && a.label.includes("idle watchdog"))).toBe(true);
+		expect(children[0].disposed).toBe(1);
+	});
+
+	it("resets the idle watchdog on every child event", async () => {
+		vi.useFakeTimers();
+		const { engine, children } = makeEngine({ autoRelease: false });
+		const run = engine.runStep(1);
+		await vi.waitFor(() => expect(children.length).toBe(1));
+
+		for (let round = 0; round < 3; round++) {
+			await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_TIMEOUT_MS / 2);
+			children[0].emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "still alive" } });
+		}
+		expect(engine.active?.status).toBe("running");
+		await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_TIMEOUT_MS + 1000);
+		expect((await run).stopReason).toBe("idle");
+	});
+
+	it("per-run idleTimeoutMs override (0 disables the watchdog)", async () => {
+		vi.useFakeTimers();
+		const { engine, children } = makeEngine({ autoRelease: false, engineDeps: { plan: new PlanStore(), idleTimeoutMs: 0 } });
+		const run = engine.runStep(1);
+		await vi.waitFor(() => expect(children.length).toBe(1));
+		await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_TIMEOUT_MS * 2);
+		children[0].release();
+		expect((await run).status).toBe("done");
+	});
+
+	it("timeoutSec aborts the step after the hard deadline", async () => {
+		vi.useFakeTimers();
+		const { engine, children } = makeEngine({ autoRelease: false, engineDeps: { plan: new PlanStore(), timeoutSec: 90 } });
+		const run = engine.runStep(1);
+		await vi.waitFor(() => expect(children.length).toBe(1));
+
+		await vi.advanceTimersByTimeAsync(45_000);
+		expect(engine.active?.status).toBe("running");
+		await vi.advanceTimersByTimeAsync(46_000);
+		const result = await run;
+		expect(result.status).toBe("aborted");
+		expect(result.stopReason).toBe("timeout");
+		expect(children[0].aborted).toBe(1);
+	});
+
+	it("maxTurns aborts once the turn budget is reached", async () => {
+		const { engine, children } = makeEngine({
+			engineDeps: { plan: new PlanStore(), maxTurns: 2 },
+			script: (emit) => {
+				emit({ type: "turn_end" });
+				emit({ type: "turn_end" });
+				emit({ type: "turn_end" }); // over budget → abort
+				emit({ type: "agent_settled" });
+			},
+		});
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("aborted");
+		expect(result.stopReason).toBe("max_turns");
+		expect(children[0].aborted).toBe(1);
+		expect(result.activities.some((a) => a.label.includes("Turn budget reached (2 turns)"))).toBe(true);
+	});
+});
+
+describe("steering", () => {
+	it("steers the running step and notes the activity", async () => {
+		const { engine, children } = makeEngine({ autoRelease: false });
+		const run = engine.runStep(1);
+		await vi_waitFor(() => children.length === 1);
+
+		await engine.steer(1, "Wrap up and report now.");
+		expect(children[0].steers).toEqual(["Wrap up and report now."]);
+		expect(engine.active?.activities.some((a) => a.kind === "note" && a.label === "Steered: Wrap up and report now.")).toBe(true);
+
+		children[0].release();
+		expect((await run).status).toBe("done");
+	});
+
+	it("throws when no step is running", async () => {
+		const { engine } = makeEngine();
+		await expect(engine.steer(1, "anything")).rejects.toThrow(/not running/);
+	});
+
+	it("throws when the ref is a different step than the running one", async () => {
+		const { engine } = makeEngine({ autoRelease: false });
+		void engine.runStep(1);
+		await vi_waitFor(() => engine.active !== undefined);
+		await expect(engine.steer(2, "wrong step")).rejects.toThrow(/is not the running step/);
+	});
+
+	it("throws a clear error for a factory without steer support", async () => {
+		const plan = new PlanStore();
+		plan.setPlan("Goal", [{ title: "Step one", task: "Do it" }]);
+		const child = new FakeChild({ autoRelease: false });
+		const steerless = child as unknown as { steer?: (m: string) => Promise<void> };
+		const savedSteer = steerless.steer;
+		steerless.steer = undefined;
+		const engine = new StepEngine({ plan, createChild: async () => child });
+		const run = engine.runStep(1);
+		await vi_waitFor(() => engine.active !== undefined);
+		await expect(engine.steer(1, "hello")).rejects.toThrow(/does not support steering/);
+		steerless.steer = savedSteer;
+		child.release();
+		await run;
+	});
+
+	it("rejects an empty steering message", async () => {
+		const { engine } = makeEngine();
+		await expect(engine.steer(1, "   ")).rejects.toThrow(/must not be empty/);
 	});
 });

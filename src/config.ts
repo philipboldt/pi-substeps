@@ -12,6 +12,9 @@
  *   PI_SUBSTEPS_SETTLE_GRACE_MS           settle sweep grace (default 2000)
  *   PI_SUBSTEPS_PROGRESS_THROTTLE_MS      progress line throttle (default 1500)
  *   PI_SUBSTEPS_PROGRESS_MAX_LINES        progress line cap per run (default 120)
+ *   PI_SUBSTEPS_IDLE_TIMEOUT_MS           idle watchdog window (default 600000 = 10 min; 0 = off)
+ *   PI_SUBSTEPS_TIMEOUT_SEC               per-step hard timeout (default off)
+ *   PI_SUBSTEPS_MAX_TURNS                 per-step turn budget (default off)
  *   PI_SUBSTEPS_CLI                       pi CLI bundle path (see cli-path.ts)
  *   PI_SUBSTEPS_DEBUG                     1 → mirror child events to stderr (engine.ts)
  */
@@ -86,6 +89,47 @@ export const DEFAULT_PROGRESS_MAX_LINES = 120;
 /** Hard cap of emitted progress lines per run. */
 export function progressMaxLines(env: Record<string, string | undefined> = process.env): number {
 	return envPositiveInt(env, "PI_SUBSTEPS_PROGRESS_MAX_LINES", DEFAULT_PROGRESS_MAX_LINES);
+}
+
+/**
+ * Default idle watchdog window: 10 minutes without a single child event →
+ * the engine aborts the child (subagents-ex stall semantics).
+ */
+export const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * Idle watchdog window: abort a step when the child emits nothing for this
+ * long (any child event resets it). 0 disables the watchdog.
+ * PI_SUBSTEPS_IDLE_TIMEOUT_MS overrides (default 600000).
+ */
+export function idleTimeoutMs(env: Record<string, string | undefined> = process.env): number {
+	const raw = env.PI_SUBSTEPS_IDLE_TIMEOUT_MS?.trim();
+	if (!raw) return DEFAULT_IDLE_TIMEOUT_MS;
+	const n = Number(raw);
+	return Number.isInteger(n) && n >= 0 ? n : DEFAULT_IDLE_TIMEOUT_MS;
+}
+
+/**
+ * Per-step hard timeout in seconds (default: off). PI_SUBSTEPS_TIMEOUT_SEC
+ * sets the process-wide default; per-run overrides go through RunStepOptions.
+ */
+export function stepTimeoutSec(env: Record<string, string | undefined> = process.env): number | undefined {
+	const raw = env.PI_SUBSTEPS_TIMEOUT_SEC?.trim();
+	if (!raw) return undefined;
+	const n = Number(raw);
+	return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * Per-step turn budget (default: off). The engine counts `turn_end` child
+ * events; reaching the budget aborts the child. PI_SUBSTEPS_MAX_TURNS sets
+ * the process-wide default.
+ */
+export function stepMaxTurns(env: Record<string, string | undefined> = process.env): number | undefined {
+	const raw = env.PI_SUBSTEPS_MAX_TURNS?.trim();
+	if (!raw) return undefined;
+	const n = Number(raw);
+	return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
 /**

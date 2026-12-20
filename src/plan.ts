@@ -8,6 +8,9 @@
 
 export type StepStatus = "pending" | "running" | "done" | "error" | "aborted";
 
+/** Cap on a step's attempts (substeps-ex retries convention: max 3 total). */
+export const MAX_STEP_ATTEMPTS = 3;
+
 export interface PlanStep {
 	id: string;
 	title: string;

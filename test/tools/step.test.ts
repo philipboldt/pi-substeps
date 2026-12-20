@@ -256,3 +256,69 @@ describe("substeps_step renderResult", () => {
 		expect(lines[1]).toContain(tail);
 	});
 });
+
+describe("substeps_step retry", () => {
+	/** Child that fails its first prompt ("model exploded") and succeeds after. */
+	function makeFailingFirstChild() {
+		const { pi, tools } = mockPi();
+		const plan = new PlanStore();
+		plan.setPlan("Ship it", [{ title: "Top news", task: "Research" }]);
+		const prompts: string[] = [];
+		let calls = 0;
+		const engine = new StepEngine({
+			plan,
+			createChild: async () => ({
+				async prompt(text: string) {
+					prompts.push(text);
+					calls += 1;
+					if (calls === 1) throw new Error("model exploded");
+				},
+				async abort() {},
+				getLastAssistantText: () => (calls > 1 ? "Done report." : ""),
+				subscribe(listener) {
+					return () => listeners_delete(listener);
+				},
+				dispose() {},
+			}),
+		});
+		pi.registerTool(createSubstepsStepTool({ plan, engine, persist: () => {} }) as never);
+		return { tool: tools.get("substeps_step")!.definition, plan, prompts };
+	}
+	function listeners_delete(_listener: unknown) {
+		/* no-op unsubscribe */
+	}
+
+	it("retry:true re-runs a failed step and feeds the previous failure into the prompt", async () => {
+		const { tool, plan, prompts } = makeFailingFirstChild();
+		const { ctx } = fakeCtx();
+
+		const failed = await tool.execute("tc1", { step: 1, watch: false }, undefined, undefined, ctx);
+		expect(failed.details.status).toBe("error");
+		expect(failed.details.attempt).toBe(1);
+		expect(plan.step("s1")!.attempts).toBe(1);
+
+		const retried = await tool.execute("tc2", { step: 1, retry: true, watch: false }, undefined, undefined, ctx);
+		expect(retried.details.status).toBe("done");
+		expect(retried.details.attempt).toBe(2);
+		expect(plan.step("s1")!.attempts).toBe(2);
+		expect(prompts[0]).not.toContain("A previous attempt failed with:");
+		expect(prompts[1]).toContain("A previous attempt failed with:");
+		expect(prompts[1]).toContain("model exploded");
+		expect(prompts[1]).toContain("do not repeat completed side effects");
+	});
+
+	it("refuses retry when the step never failed", async () => {
+		const { tool, plan } = makeFailingFirstChild();
+		const { ctx } = fakeCtx();
+
+		const first = await tool.execute("tc1", { step: 1, watch: false }, undefined, undefined, ctx);
+		expect(first.details.status).toBe("error");
+		// Retry succeeds.
+		const retried = await tool.execute("tc2", { step: 1, retry: true, watch: false }, undefined, undefined, ctx);
+		expect(retried.details.status).toBe("done");
+		// Third attempt without retry → not retryable (status back to done).
+		await expect(
+			tool.execute("tc3", { step: 1, retry: true, watch: false }, undefined, undefined, ctx),
+		).rejects.toThrow(/not retryable/);
+	});
+});

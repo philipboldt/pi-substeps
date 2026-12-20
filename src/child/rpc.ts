@@ -205,6 +205,15 @@ function createRpcHandle(
 		abort: async (): Promise<void> => {
 			if (ctx.pid != null) await ctx.kill(ctx.pid);
 		},
+		steer: (message: string): Promise<void> => {
+			// RPC `steer` command: delivered after the current assistant turn,
+			// before the next LLM call. Fire-and-forget: the response ack is a
+			// `response` record the stream parser already skips; EPIPE after
+			// settle just means the child finished first.
+			const line = JSON.stringify({ id: `substeps-steer-${++promptCounter}`, type: "steer", message }) + "\n";
+			child.stdin?.write(line);
+			return Promise.resolve();
+		},
 		getLastAssistantText: () => assistantText || undefined,
 		subscribe: (listener: (event: ChildEvent) => void): (() => void) => {
 			listeners.add(listener);

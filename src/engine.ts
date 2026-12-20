@@ -11,6 +11,7 @@
 
 import type { ChildEvent, ChildFactory } from "./child/types.ts";
 import { sdkChildFactory } from "./child/sdk.ts";
+import { idleTimeoutMs as configIdleTimeoutMs, stepMaxTurns as configStepMaxTurns, stepTimeoutSec as configStepTimeoutSec } from "./config.ts";
 import {
 	HANDOFF_TOTAL_CAP,
 	buildPlanOverview,
@@ -21,7 +22,7 @@ import {
 } from "./prompt.ts";
 import { readResultReport, writeResultArtifact } from "./results.ts";
 import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
-import { PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
+import { MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
 
 export interface StepActivity {
 	at: number;
@@ -31,6 +32,12 @@ export interface StepActivity {
 
 /** Cap for streamed tool-argument deltas (the watch window uses the same). */
 const TOOL_ARGS_MAX = 600;
+
+/** Cap for the retry failure-feedback text in the prompt. */
+const RETRY_FEEDBACK_CAP = 2000;
+
+/** Why a watchdog stopped a run (subagents-ex RunStop reasons). */
+export type WatchdogStopReason = "timeout" | "idle" | "max_turns";
 
 export type RunStatus = "running" | "done" | "error" | "aborted";
 
@@ -48,6 +55,10 @@ export interface RunHandle {
 	childPid?: number;
 	/** Bumped on every change so renderers can cheaply detect updates. */
 	revision: number;
+	/** Attempt number of this run (1-based; retries bump it). */
+	attempt?: number;
+	/** Set when a watchdog/limit stopped the run (status settles as "aborted"). */
+	stopReason?: WatchdogStopReason;
 }
 
 export interface StepResult {
@@ -62,6 +73,10 @@ export interface StepResult {
 	childPid?: number;
 	/** Path of the durable step-result artifact (when resultsDir is configured). */
 	artifactPath?: string;
+	/** Attempt number of this run (1-based; retries bump it). */
+	attempt?: number;
+	/** Set when a watchdog/limit stopped the run. */
+	stopReason?: WatchdogStopReason;
 }
 
 export interface RunStepOptions {
@@ -79,6 +94,14 @@ export interface RunStepOptions {
 	eventSink?: (line: string) => void;
 	/** Per-run handoff mode override; default: the engine's handoffMode ("deps"). */
 	handoff?: HandoffMode;
+	/** Re-run a failed step, appending the previous failure as feedback. */
+	retry?: boolean;
+	/** Hard timeout for this run in seconds (0/undefined = off). */
+	timeoutSec?: number;
+	/** Turn budget for this run (0/undefined = off). */
+	maxTurns?: number;
+	/** Idle watchdog window in ms; any child event resets it (0 = off). */
+	idleTimeoutMs?: number;
 }
 
 export interface StepEngineDeps {
@@ -102,6 +125,12 @@ export interface StepEngineDeps {
 	 * before this one), or "none". Per-run override: RunStepOptions.handoff.
 	 */
 	handoffMode?: HandoffMode;
+	/** Default per-step hard timeout in seconds; default config stepTimeoutSec() (off). */
+	timeoutSec?: number;
+	/** Default per-step turn budget; default config stepMaxTurns() (off). */
+	maxTurns?: number;
+	/** Default idle watchdog window (ms); default config idleTimeoutMs() (10 min). */
+	idleTimeoutMs?: number;
 }
 
 export class StepEngine {
@@ -165,6 +194,22 @@ export class StepEngine {
 		const step = plan.step(ref);
 		if (!step) throw new Error(`Unknown step "${ref}". Use substeps_status to list steps.`);
 
+		// Retry with failure feedback: only a previously failed/aborted step may
+		// be retried, and the attempts are capped (substeps-ex: max 3 total).
+		const retryRequested = options.retry === true;
+		if (retryRequested) {
+			if (step.status !== "error" && step.status !== "aborted") {
+				throw new Error(
+					`Step "${step.id}" (${step.title}) is not retryable: its last status is "${step.status}". retry: true re-runs the last failed attempt with its failure as feedback.`,
+				);
+			}
+			if (step.attempts >= MAX_STEP_ATTEMPTS) {
+				throw new Error(
+					`Step "${step.id}" already used ${step.attempts} of ${MAX_STEP_ATTEMPTS} attempts (cap). Adjust its task/context, or run it without retry.`,
+				);
+			}
+		}
+
 		const index = plan.stepIndex(step.id);
 		const handoffMode = options.handoff ?? this.#deps.handoffMode ?? "deps";
 		const rawTask = options.task?.trim() || step.task;
@@ -172,6 +217,7 @@ export class StepEngine {
 		// a reference without a result yet fails the run with a clear error.
 		const task = expandTaskPlaceholders(rawTask, (ref) => this.#resolvePlaceholder(step, ref));
 		const previousResults = this.#collectHandoff(step, handoffMode);
+		const retryFeedback = retryRequested ? this.#retryFeedback(step) : undefined;
 
 		const handle: RunHandle = {
 			stepId: step.id,
@@ -186,6 +232,7 @@ export class StepEngine {
 		this.#last = handle;
 
 		plan.markRunning(step.id);
+		handle.attempt = step.attempts;
 		this.#deps.onPlanChanged?.(plan);
 		this.#emit();
 
@@ -196,6 +243,33 @@ export class StepEngine {
 			(process.env.PI_SUBSTEPS_DEBUG ? (line) => process.stderr.write(line + "\n") : undefined);
 		let unsubscribe: (() => void) | undefined;
 		let aborted = false;
+
+		// Watchdog/limits (subagents-ex semantics): a hard timeout, an idle
+		// watchdog reset by EVERY child event, and an optional turn budget.
+		// Any trigger notes an activity, flips the run into aborted, and
+		// tree-kills the child via its handle (abort → killTree in rpc mode).
+		const idleMs = options.idleTimeoutMs ?? this.#deps.idleTimeoutMs ?? configIdleTimeoutMs();
+		const timeoutSec = options.timeoutSec ?? this.#deps.timeoutSec ?? configStepTimeoutSec();
+		const maxTurns = options.maxTurns ?? this.#deps.maxTurns ?? configStepMaxTurns();
+		let turns = 0;
+		let idleTimer: ReturnType<typeof setTimeout> | undefined;
+		let hardTimer: ReturnType<typeof setTimeout> | undefined;
+		const triggerStop = (reason: WatchdogStopReason, message: string): void => {
+			if (aborted || handle.status !== "running") return;
+			handle.stopReason = reason;
+			aborted = true;
+			this.#addActivity(handle, "note", message);
+			void this.#activeChild?.abort().catch(() => {});
+		};
+		const armIdle = (): void => {
+			if (!idleMs) return;
+			if (idleTimer) clearTimeout(idleTimer);
+			idleTimer = setTimeout(
+				() => triggerStop("idle", `No child events for ${Math.round(idleMs / 1000)}s — idle watchdog abort`),
+				idleMs,
+			);
+			(idleTimer as { unref?: () => void }).unref?.();
+		};
 
 		const onAbort = (): void => {
 			aborted = true;
@@ -221,6 +295,12 @@ export class StepEngine {
 			if (typeof child.pid === "number") handle.childPid = child.pid;
 
 			unsubscribe = child.subscribe((event) => {
+				// Every child event is progress: reset the idle watchdog.
+				armIdle();
+				if (event.type === "turn_end" && maxTurns) {
+					turns += 1;
+					if (turns >= maxTurns) triggerStop("max_turns", `Turn budget reached (${maxTurns} turns) — aborting`);
+				}
 				this.#recordActivity(handle, event);
 				if (debugSink) {
 					try {
@@ -240,9 +320,19 @@ export class StepEngine {
 				planOverview: buildPlanOverview(storePlan.steps),
 				parentContext: options.context,
 				previousResults,
+				...(retryFeedback ? { retryFeedback } : {}),
 			});
 
 			this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);
+			// Hard timeout: set once, counts from the first prompt.
+			if (timeoutSec) {
+				hardTimer = setTimeout(
+					() => triggerStop("timeout", `Step exceeded its ${timeoutSec}s timeout — aborting`),
+					timeoutSec * 1000,
+				);
+				(hardTimer as { unref?: () => void }).unref?.();
+			}
+			armIdle();
 			await child.prompt(prompt);
 
 			const finalText = child.getLastAssistantText() ?? "";
@@ -271,12 +361,50 @@ export class StepEngine {
 			return this.#finish(handle);
 		} finally {
 			unsubscribe?.();
+			if (idleTimer) clearTimeout(idleTimer);
+			if (hardTimer) clearTimeout(hardTimer);
 			options.signal?.removeEventListener("abort", onAbort);
 			child?.dispose();
 			this.#activeChild = undefined;
 			this.#active = undefined;
 			this.#emit();
 		}
+	}
+
+	/**
+	 * Deliver a steering message to the running step's child (substeps_steer).
+	 * Only while the step runs and the child factory supports steering; any
+	 * other combination throws a clear error.
+	 */
+	async steer(stepRef: string | number, message: string): Promise<void> {
+		const text = message.trim();
+		if (!text) throw new Error("Steering message must not be empty.");
+		const step = this.#deps.plan.step(stepRef);
+		if (!step) throw new Error(`Unknown step "${stepRef}". Use substeps_status to list steps.`);
+		const handle = this.#active;
+		if (!handle) {
+			throw new Error(`Step "${step.id}" (${step.title}) is not running — no subagent is active. Steering needs a live step.`);
+		}
+		if (step.id !== handle.stepId) {
+			throw new Error(`Step "${step.id}" is not the running step ("${handle.stepId}" is running).`);
+		}
+		const child = this.#activeChild;
+		if (!child?.steer) {
+			throw new Error(`The child of step "${step.id}" does not support steering (this child factory has no steer).`);
+		}
+		await child.steer(text);
+		this.#addActivity(handle, "note", `Steered: ${text.length > 120 ? `${text.slice(0, 119)}…` : text}`);
+	}
+
+	/** Failure-feedback text for a retried step (error first, report tail as fallback). */
+	#retryFeedback(step: PlanStep): { attempt: number; reason: string } {
+		const last = this.#last;
+		const reason =
+			(last && last.stepId === step.id && last.error) ||
+			this.#stepReport(step.id)?.trim() ||
+			(last && last.stepId === step.id && last.status === "aborted" ? "the attempt was aborted (no error recorded)" : undefined) ||
+			"unknown error (no failure detail recorded)";
+		return { attempt: step.attempts, reason: reason.length > RETRY_FEEDBACK_CAP ? reason.slice(0, RETRY_FEEDBACK_CAP - 1) + "…" : reason };
 	}
 
 	/** Abort the currently running step (if any). */
@@ -301,6 +429,8 @@ export class StepEngine {
 			...(handle.error ? { error: handle.error } : {}),
 			...(handle.childPid != null ? { childPid: handle.childPid } : {}),
 			...(artifactPath ? { artifactPath } : {}),
+			...(handle.attempt != null ? { attempt: handle.attempt } : {}),
+			...(handle.stopReason ? { stopReason: handle.stopReason } : {}),
 		};
 	}
 

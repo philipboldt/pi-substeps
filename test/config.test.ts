@@ -3,14 +3,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	childBackend,
+	DEFAULT_IDLE_TIMEOUT_MS,
 	DEFAULT_PROGRESS_MAX_LINES,
 	DEFAULT_PROGRESS_THROTTLE_MS,
 	DEFAULT_SETTLE_GRACE_MS,
 	defaultRunsDir,
+	idleTimeoutMs,
 	progressMaxLines,
 	progressThrottleMs,
 	runsDir,
 	settleGraceMs,
+	stepMaxTurns,
+	stepTimeoutSec,
 } from "../src/config.ts";
 
 const ENV_KEYS = [
@@ -19,6 +23,9 @@ const ENV_KEYS = [
 	"PI_SUBSTEPS_SETTLE_GRACE_MS",
 	"PI_SUBSTEPS_PROGRESS_THROTTLE_MS",
 	"PI_SUBSTEPS_PROGRESS_MAX_LINES",
+	"PI_SUBSTEPS_IDLE_TIMEOUT_MS",
+	"PI_SUBSTEPS_TIMEOUT_SEC",
+	"PI_SUBSTEPS_MAX_TURNS",
 ] as const;
 
 describe("config", () => {
@@ -120,6 +127,57 @@ describe("config", () => {
 		it("invalid value falls back to the default", () => {
 			process.env.PI_SUBSTEPS_PROGRESS_MAX_LINES = "-1";
 			expect(progressMaxLines()).toBe(DEFAULT_PROGRESS_MAX_LINES);
+		});
+	});
+	describe("idleTimeoutMs", () => {
+		it("defaults to 10 minutes", () => {
+			expect(DEFAULT_IDLE_TIMEOUT_MS).toBe(600_000);
+			expect(idleTimeoutMs()).toBe(600_000);
+		});
+		it("PI_SUBSTEPS_IDLE_TIMEOUT_MS overrides", () => {
+			process.env.PI_SUBSTEPS_IDLE_TIMEOUT_MS = "5000";
+			expect(idleTimeoutMs()).toBe(5_000);
+		});
+		it("0 disables the watchdog", () => {
+			process.env.PI_SUBSTEPS_IDLE_TIMEOUT_MS = "0";
+			expect(idleTimeoutMs()).toBe(0);
+		});
+		it("invalid values fall back to the default", () => {
+			for (const raw of ["abc", "-3", "2.5", ""]) {
+				process.env.PI_SUBSTEPS_IDLE_TIMEOUT_MS = raw;
+				expect(idleTimeoutMs()).toBe(DEFAULT_IDLE_TIMEOUT_MS);
+			}
+		});
+		it("accepts an explicit env record (DI)", () => {
+			expect(idleTimeoutMs({})).toBe(DEFAULT_IDLE_TIMEOUT_MS);
+			expect(idleTimeoutMs({ PI_SUBSTEPS_IDLE_TIMEOUT_MS: "1" })).toBe(1);
+		});
+	});
+
+	describe("stepTimeoutSec / stepMaxTurns", () => {
+		it("default off (undefined)", () => {
+			expect(stepTimeoutSec()).toBeUndefined();
+			expect(stepMaxTurns()).toBeUndefined();
+		});
+		it("PI_SUBSTEPS_TIMEOUT_SEC sets the default timeout", () => {
+			process.env.PI_SUBSTEPS_TIMEOUT_SEC = "120";
+			expect(stepTimeoutSec()).toBe(120);
+		});
+		it("non-positive/invalid timeout falls back to off", () => {
+			for (const raw of ["0", "-5", "soon"]) {
+				process.env.PI_SUBSTEPS_TIMEOUT_SEC = raw;
+				expect(stepTimeoutSec()).toBeUndefined();
+			}
+		});
+		it("PI_SUBSTEPS_MAX_TURNS sets the turn budget", () => {
+			process.env.PI_SUBSTEPS_MAX_TURNS = "25";
+			expect(stepMaxTurns()).toBe(25);
+		});
+		it("non-positive/invalid turn budget falls back to off", () => {
+			for (const raw of ["0", "2.5", "many"]) {
+				process.env.PI_SUBSTEPS_MAX_TURNS = raw;
+				expect(stepMaxTurns()).toBeUndefined();
+			}
 		});
 	});
 });

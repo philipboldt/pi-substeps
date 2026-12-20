@@ -8,7 +8,7 @@
 
 import type { RunHandle, StepResult } from "../engine.ts";
 import { formatDuration, statusIcon, truncateText } from "../format.ts";
-import type { Plan } from "../plan.ts";
+import { MAX_STEP_ATTEMPTS, type Plan } from "../plan.ts";
 
 /** Activity lines shown in the live tool-call rendering while a step runs. */
 export const LIVE_ACTIVITY_LIMIT = 10;
@@ -49,7 +49,8 @@ export function renderStatus(planObject: Plan | undefined, run: RunHandle | unde
 	const lines: string[] = [`Goal: ${planObject.goal}`, ""];
 	planObject.steps.forEach((step, i) => {
 		const marker = step.status === "running" ? "⏳" : statusIcon(step.status);
-		lines.push(`${marker} ${i + 1}. [${step.id}] ${step.title}${step.status === "running" ? "  (running)" : ""}`);
+		const attempts = step.attempts > 1 ? `  (attempt ${step.attempts}/${MAX_STEP_ATTEMPTS})` : "";
+		lines.push(`${marker} ${i + 1}. [${step.id}] ${step.title}${step.status === "running" ? "  (running)" : ""}${attempts}`);
 	});
 	if (run) {
 		lines.push("");
@@ -64,7 +65,9 @@ export function renderStatus(planObject: Plan | undefined, run: RunHandle | unde
 
 /** Finished-step tool result text: header, report/error body, artifact path, activity trace. */
 export function renderStepResult(result: StepResult): string {
-	const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}`;
+	const attemptNote = result.attempt != null && result.attempt > 1 ? ` · attempt ${result.attempt}/${MAX_STEP_ATTEMPTS}` : "";
+	const stopNote = result.stopReason ? ` · stopped by ${result.stopReason === "max_turns" ? "turn budget" : `${result.stopReason} watchdog`}` : "";
+	const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}${attemptNote}${stopNote}`;
 	let body: string;
 	if (result.status === "error") {
 		body = `${head}\n\nError:\n${result.error ?? "unknown"}`;

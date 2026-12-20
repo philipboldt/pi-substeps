@@ -25,6 +25,7 @@ export const sdkChildFactory: ChildFactory = async (options) => {
 	return {
 		prompt: (text) => session.prompt(text),
 		abort: () => session.abort(),
+		steer: (message) => session.steer(message).then(() => {}),
 		getLastAssistantText: () => session.getLastAssistantText(),
 		subscribe: (listener) =>
 			session.subscribe((event) => {

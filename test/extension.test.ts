@@ -24,7 +24,7 @@ describe("substeps extension wiring", () => {
 		const { pi, tools, commands, shortcuts } = mockPi();
 		substepsExtension(pi);
 
-		expect([...tools.keys()].sort()).toEqual(["substeps_plan", "substeps_result", "substeps_status", "substeps_step"]);
+		expect([...tools.keys()].sort()).toEqual(["substeps_plan", "substeps_result", "substeps_status", "substeps_steer", "substeps_step"]);
 		expect(commands.has("substeps")).toBe(true);
 		expect(shortcuts.some((s) => s.shortcut === "alt+w")).toBe(true);
 	});
