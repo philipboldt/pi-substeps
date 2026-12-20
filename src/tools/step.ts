@@ -11,6 +11,7 @@ import { coerceWatchValue } from "../config.ts";
 import type { RunHandle, StepResult } from "../engine.ts";
 import { formatDuration } from "../format.ts";
 import { createProgressEmitter } from "../progress.ts";
+import { STEP_THINKING_LEVELS } from "../plan.ts";
 import {
 	ACTIVITY_TRACE_LIMIT,
 	activityMark,
@@ -46,7 +47,20 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			),
 			retry: Type.Optional(
 				Type.Boolean({ description: "Re-run a failed step: the previous error/report is appended to the prompt as failure feedback. Max 3 attempts per step." }),
-			),			watch: Type.Optional(
+			),
+			model: Type.Optional(Type.String({ description: "Model override for this step's child (name or pattern). Precedence: here > plan step field > agent type > engine default." })),
+			thinking: Type.Optional(
+				Type.Union(STEP_THINKING_LEVELS.map((level) => Type.Literal(level)), {
+					description: "Thinking-level override for this step's child. Same precedence as model.",
+				}),
+			),
+			tools: Type.Optional(
+				Type.Array(Type.String(), {
+					description: "Tool allowlist for this step's child (tool names; unknown names are ignored). Overrides the step/agent tool defaults and the kind default.",
+				}),
+			),
+			cwd: Type.Optional(Type.String({ description: "Working directory for this step's child (also the root for .pi/agents resolution). Default: the parent's cwd." })),
+			watch: Type.Optional(
 				Type.Union(
 					[Type.Literal("auto"), Type.Literal("overlay"), Type.Boolean(), Type.String()],
 					{ description: "In-TUI visibility during the step: 'auto' (live trace inline in the chat window, none in RPC), 'overlay' (in-TUI live overlay), false (compact status only). Default 'auto'. Never opens an external terminal window. String forms like 'false'/'true' are coerced." },
@@ -127,9 +141,12 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					task: params.task,
 					context: params.context,
 					signal,
-					cwd: ctx.cwd,
+					cwd: params.cwd ?? ctx.cwd,
 					...(params.handoff ? { handoff: params.handoff } : {}),
 					...(params.retry ? { retry: true } : {}),
+					...(params.model ? { model: params.model } : {}),
+					...(params.thinking ? { thinking: params.thinking } : {}),
+					...(params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
 				});
 			} finally {
 				if (tick) clearInterval(tick);

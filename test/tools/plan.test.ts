@@ -191,3 +191,66 @@ describe("substeps_plan tool: editing ops (2.1)", () => {
 		expect(missing.text).toContain("at least one");
 	});
 });
+
+describe("substeps_plan agent + config fields (2.4/1.5)", () => {
+	it("set carries agent/model/thinking/tools and the summary shows the agent badge", async () => {
+		const { tools, plan } = makeTools();
+		const { ctx } = fakeCtx();
+		const result = await tools.get("substeps_plan")!.definition.execute(
+			"tc1",
+			{
+				goal: "Ship it",
+				steps: [
+					{ title: "Scout", task: "Map" },
+					{ title: "Review", task: "Review", kind: "review", agent: "reviewer", model: "m", thinking: "high", tools: ["read", "grep"] },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(result.content[0].text).toContain("2. [s2] Review [review] @reviewer");
+		expect(plan.step("s2")).toMatchObject({ agent: "reviewer", model: "m", thinking: "high", tools: ["read", "grep"] });
+	});
+
+	it("editStep patches agent/model/thinking/tools", async () => {
+		const { tools, plan } = makeTools();
+		const { ctx } = fakeCtx();
+		await tools.get("substeps_plan")!.definition.execute(
+			"tc1",
+			{ goal: "Ship it", steps: [{ title: "Do it", task: "Do" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const result = await tools.get("substeps_plan")!.definition.execute(
+			"tc2",
+			{ op: "editStep", step: "s1", agent: "reviewer", model: "m2", thinking: "low", tools: ["read"] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(result.content[0].text).toContain("Edited step s1.");
+		expect(plan.step("s1")).toMatchObject({ agent: "reviewer", model: "m2", thinking: "low", tools: ["read"] });
+	});
+
+	it("an invalid agent/model surfaces as a tool error", async () => {
+		const { tools } = makeTools();
+		const { ctx } = fakeCtx();
+		await tools.get("substeps_plan")!.definition.execute(
+			"tc1",
+			{ goal: "Ship it", steps: [{ title: "Do it", task: "Do" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const result = await tools.get("substeps_plan")!.definition.execute(
+			"tc2",
+			{ op: "editStep", step: "s1", agent: "  " },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(JSON.stringify(result)).toContain("non-empty agent");
+	});
+});

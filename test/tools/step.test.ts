@@ -322,3 +322,59 @@ describe("substeps_step retry", () => {
 		).rejects.toThrow(/not retryable/);
 	});
 });
+
+describe("substeps_step per-step config params (1.5)", () => {
+	/** Tool wired over a child factory that records CreateChildOptions. */
+	function makeConfigTool() {
+		const { pi, tools } = mockPi();
+		const plan = new PlanStore();
+		plan.setPlan("Ship it", [{ title: "Top news", task: "Research" }]);
+		const options: import("../../src/child/types.ts").CreateChildOptions[] = [];
+		const engine = new StepEngine({ plan, createChild: async (opts) => { options.push(opts); return makeSyncChild([], 1); } });
+		pi.registerTool(createSubstepsStepTool({ plan, engine, persist: () => {} }) as never);
+		return { tool: tools.get("substeps_step")!.definition, options };
+	}
+
+	it("passes model/thinking/tools through to the child factory", async () => {
+		const { tool, options } = makeConfigTool();
+		const { ctx } = fakeCtx();
+		const result = await tool.execute(
+			"tc1",
+			{ step: 1, watch: false, model: "m1", thinking: "high", tools: ["read", "grep"] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(result.details.status).toBe("done");
+		expect(options[0].model).toBe("m1");
+		expect(options[0].thinkingLevel).toBe("high");
+		expect(options[0].tools).toEqual(["read", "grep"]);
+	});
+
+	it("an explicit cwd param beats the parent ctx cwd", async () => {
+		const { tool, options } = makeConfigTool();
+		const { ctx } = fakeCtx();
+		await tool.execute("tc1", { step: 1, watch: false, cwd: "C:/elsewhere" }, undefined, undefined, ctx);
+		expect(options[0].cwd).toBe("C:/elsewhere");
+		// Without the param, the parent's ctx.cwd applies.
+		const second = makeConfigTool();
+		await second.tool.execute("tc2", { step: 1, watch: false }, undefined, undefined, fakeCtx().ctx);
+		expect(second.options[0].cwd).toBe("C:/tmp/project");
+	});
+
+	it("an unknown agent on the step surfaces as a tool error, not a crash", async () => {
+		const { pi, tools } = mockPi();
+		const plan = new PlanStore();
+		plan.setPlan("Ship it", [{ title: "Top news", task: "Research", agent: "ghost-agent" }]);
+		const engine = new StepEngine({ plan, createChild: async () => makeSyncChild([], 1) });
+		pi.registerTool(createSubstepsStepTool({ plan, engine, persist: () => {} }) as never);
+		const { ctx } = fakeCtx();
+		// Pre-spawn rejection: pi surfaces a throwing tool execute as a tool error;
+		// no attempt is consumed and the step stays pending.
+		await expect(
+			tools.get("substeps_step")!.definition.execute("tc1", { step: 1, watch: false }, undefined, undefined, ctx),
+		).rejects.toThrow(/names agent "ghost-agent"/);
+		expect(plan.step("s1")!.attempts).toBe(0);
+		expect(plan.step("s1")!.status).toBe("pending");
+	});
+});

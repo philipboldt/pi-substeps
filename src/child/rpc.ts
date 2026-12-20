@@ -70,6 +70,9 @@ export function rpcChildFactory(opts: RpcChildFactoryOptions = {}): ChildFactory
 		if (options.tools && options.tools.length > 0) args.push("--tools", options.tools.join(","));
 		if (typeof options.model === "string" && options.model) args.push("--model", options.model);
 		if (options.thinkingLevel) args.push("--thinking", String(options.thinkingLevel));
+		// Agent type system prompt (PLAN.md 2.4): the pi CLI's --system-prompt
+		// flag replaces the base prompt with exactly this text.
+		if (options.systemPrompt) args.push("--system-prompt", options.systemPrompt);
 
 		const child = spawnFn(process.execPath, args, {
 			stdio: ["pipe", "pipe", "pipe"],

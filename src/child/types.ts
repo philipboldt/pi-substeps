@@ -39,6 +39,11 @@ export interface CreateChildOptions {
 	tools?: string[];
 	/** Tool names to disable, e.g. our own substeps tools to avoid recursion. */
 	excludeTools?: string[];
+	/**
+	 * Agent system prompt (PLAN.md 2.4, resolved from .pi/agents frontmatter):
+	 * replaces the child's base system prompt. Omitted = pi's default prompt.
+	 */
+	systemPrompt?: string;
 	/** Which prior step reports the step prompt carries (informational for factories). */
 	handoff?: HandoffMode;
 }

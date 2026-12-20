@@ -13,7 +13,7 @@
 
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { STEP_KINDS, type PlanStepInput } from "../plan.ts";
+import { STEP_KINDS, STEP_THINKING_LEVELS, type PlanStepInput } from "../plan.ts";
 import { errorResult } from "../ui/render.ts";
 import type { SubstepsToolContext } from "./context.ts";
 
@@ -37,6 +37,14 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 				description: "Step kind: 'work' (default: full toolset), 'review' (read-only tools + verdict/issues output contract), 'research' (read + web tools, no bash).",
 			}),
 		),
+		agent: Type.Optional(
+			Type.String({
+				description: "Agent type name: resolved from <cwd>/.pi/agents/<name>.md frontmatter (system prompt, model, tools). Falls back to the built-in step behavior when the file carries no fields.",
+			}),
+		),
+		model: Type.Optional(Type.String({ description: "Model override for this step's child (beats the agent/engine default)" })),
+		thinking: Type.Optional(Type.Union(STEP_THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "Thinking-level override for this step's child" })),
+		tools: Type.Optional(Type.Array(Type.String(), { description: "Tool allowlist override for this step's child (beats the kind default)" })),
 	});
 
 	/** Render the plan summary shared by all ops. */
@@ -45,7 +53,8 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 		if (!planObject) return "No plan set. Call again with op 'set' (goal + steps) to create one.";
 		const lines = planObject.steps.map((s, i) => {
 			const kind = s.kind && s.kind !== "work" ? ` [${s.kind}]` : "";
-			return `${i + 1}. [${s.id}] ${s.title}${kind} — ${s.status}`;
+			const agent = s.agent ? ` @${s.agent}` : "";
+			return `${i + 1}. [${s.id}] ${s.title}${kind}${agent} — ${s.status}`;
 		});
 		return `Plan: ${planObject.goal} (${planObject.steps.length} steps)\n\n${lines.join("\n")}\n\nRun a step with substeps_step, review the result, then continue.`;
 	};
@@ -54,7 +63,7 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 		name: "substeps_plan",
 		label: "Substeps: plan",
 		description:
-			"Create or edit the ordered plan of steps for sequential subagents. op 'set' (default) replaces the whole plan; 'add' appends steps; 'remove' deletes steps by ref; 'reorder' reorders; 'editStep' patches one step (title/task/dependsOn/kind — a done step keeps its result); clear: true drops the plan. Each step runs with its own fresh subagent (clean context), one at a time.",
+			"Create or edit the ordered plan of steps for sequential subagents. op 'set' (default) replaces the whole plan; 'add' appends steps; 'remove' deletes steps by ref; 'reorder' reorders; 'editStep' patches one step (title/task/dependsOn/kind/agent/model/thinking/tools — a done step keeps its result); clear: true drops the plan. A step may set kind (work|review|research) and agent ('.pi/agents/<name>.md' frontmatter) plus per-step model/thinking/tools overrides. Each step runs with its own fresh subagent (clean context), one at a time.",
 		parameters: Type.Object({
 			op: Type.Optional(
 				Type.Union([Type.Literal("set"), Type.Literal("add"), Type.Literal("remove"), Type.Literal("reorder"), Type.Literal("editStep")], {
@@ -73,6 +82,10 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 			task: Type.Optional(Type.String({ description: "New task text (op 'editStep')" })),
 			dependsOn: Type.Optional(Type.Array(Type.String(), { description: "New dependsOn refs (op 'editStep')" })),
 			kind: Type.Optional(Type.Union(STEP_KINDS.map((k) => Type.Literal(k)), { description: "New step kind (op 'editStep')" })),
+			agent: Type.Optional(Type.String({ description: "New agent type name (op 'editStep')" })),
+			model: Type.Optional(Type.String({ description: "New model override (op 'editStep')" })),
+			thinking: Type.Optional(Type.Union(STEP_THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "New thinking-level override (op 'editStep')" })),
+			tools: Type.Optional(Type.Array(Type.String(), { description: "New tool allowlist override (op 'editStep')" })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			const op = params.op ?? "set";
@@ -139,6 +152,10 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 					...(params.task !== undefined ? { task: params.task } : {}),
 					...(params.dependsOn !== undefined ? { dependsOn: params.dependsOn } : {}),
 					...(params.kind !== undefined ? { kind: params.kind } : {}),
+					...(params.agent !== undefined ? { agent: params.agent } : {}),
+					...(params.model !== undefined ? { model: params.model } : {}),
+					...(params.thinking !== undefined ? { thinking: params.thinking } : {}),
+					...(params.tools !== undefined ? { tools: params.tools } : {}),
 				});
 				if (outcome.resetResult) engine.resetStepResult(outcome.step.id);
 				const planObject = plan.getPlan()!;

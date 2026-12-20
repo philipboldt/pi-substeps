@@ -22,6 +22,15 @@ export const sdkChildFactory: ChildFactory = async (options) => {
 		excludeTools: [...(options.excludeTools ?? []), ...SUBSTEPS_TOOL_NAMES],
 	});
 
+	// Agent system prompt (PLAN.md 2.4): AgentState replays system messages in
+	// order, and a leading system message IS the base prompt — the fresh
+	// in-memory session starts empty, so seeding one message replaces pi's
+	// default prompt with the agent's.
+	if (options.systemPrompt) {
+		const state = (session as unknown as { agent: { state: { messages: unknown[] } } }).agent.state;
+		state.messages = [{ role: "system", content: options.systemPrompt, timestamp: Date.now() }];
+	}
+
 	return {
 		prompt: (text) => session.prompt(text),
 		abort: () => session.abort(),

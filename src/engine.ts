@@ -11,6 +11,7 @@
 
 import type { ChildEvent, ChildFactory } from "./child/types.ts";
 import { sdkChildFactory } from "./child/sdk.ts";
+import { resolveAgent } from "./agents.ts";
 import { idleTimeoutMs as configIdleTimeoutMs, stepMaxTurns as configStepMaxTurns, stepTimeoutSec as configStepTimeoutSec } from "./config.ts";
 import {
 	HANDOFF_TOTAL_CAP,
@@ -22,7 +23,7 @@ import {
 } from "./prompt.ts";
 import { readResultReport, writeResultArtifact } from "./results.ts";
 import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
-import { kindDefaultTools, MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
+import { kindDefaultTools, MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus, type StepThinkingLevel } from "./plan.ts";
 
 export interface StepActivity {
 	at: number;
@@ -86,9 +87,13 @@ export interface RunStepOptions {
 	context?: string;
 	/** External abort signal (e.g. the parent tool call's signal). */
 	signal?: AbortSignal;
-	/** Tool allowlist for the child. */
+	/** Tool allowlist for the child. Highest precedence over step/agent/kind defaults. */
 	tools?: string[];
-	/** Working directory for the child. Defaults to the engine's cwd. */
+	/** Model override for the child (name/pattern). Precedence: run param > plan step field > agent > engine default. */
+	model?: string;
+	/** Thinking-level override for the child. Same precedence as model. */
+	thinking?: StepThinkingLevel;
+	/** Working directory for the child (also the agent-resolution root). Defaults to the engine's cwd. */
 	cwd?: string;
 	/** Mirror child events as one-line strings (e.g. a watch window log). */
 	eventSink?: (line: string) => void;
@@ -219,6 +224,22 @@ export class StepEngine {
 		const previousResults = this.#collectHandoff(step, handoffMode);
 		const retryFeedback = retryRequested ? this.#retryFeedback(step) : undefined;
 
+		// Per-step configuration + agent types (PLAN.md 1.5/2.4). Precedence for
+		// model/thinking/tools: run param > plan step field > agent definition >
+		// engine default; tools additionally fall back to the kind default. An
+		// agent named on the step but nowhere on disk fails the run with a clear
+		// error (a typo'd agent must not silently run with built-in behavior).
+		const runCwd = options.cwd ?? this.#deps.cwd;
+		const agentDef = step.agent ? resolveAgent(step.agent, runCwd) : undefined;
+		if (step.agent && !agentDef) {
+			throw new Error(
+				`Step "${step.id}" (${step.title}) names agent "${step.agent}", but no .pi/agents/${step.agent}.md was found from "${runCwd ?? process.cwd()}" upward. Create the agent file, or edit the step to drop the agent.`,
+			);
+		}
+		const model = options.model ?? step.model ?? agentDef?.model ?? this.#deps.model;
+		const thinkingLevel = options.thinking ?? step.thinking ?? (agentDef?.thinking as StepThinkingLevel | undefined) ?? this.#deps.thinkingLevel;
+		const tools = options.tools ?? step.tools ?? agentDef?.tools ?? kindDefaultTools(step.kind);
+
 		const handle: RunHandle = {
 			stepId: step.id,
 			stepTitle: step.title,
@@ -282,14 +303,17 @@ export class StepEngine {
 
 		try {
 			child = await this.#createChild({
-				cwd: options.cwd ?? this.#deps.cwd,
-				model: this.#deps.model,
-				thinkingLevel: this.#deps.thinkingLevel,
+				cwd: runCwd,
+				model,
+				thinkingLevel,
 				// Tool selection: an explicit per-run allowlist wins; otherwise a
 				// review/research step falls back to its kind's read-only default
 				// (PLAN.md 2.2), and "work" steps keep pi's default selection.
-				tools: options.tools ?? kindDefaultTools(step.kind),
+				// An agent type's tools sit in between (run > step > agent > kind).
+				tools,
 				handoff: handoffMode,
+				// Agent system prompt (PLAN.md 2.4): replaces the child's base prompt.
+				...(agentDef?.systemPrompt ? { systemPrompt: agentDef.systemPrompt } : {}),
 			});
 			this.#activeChild = child;
 
@@ -325,6 +349,7 @@ export class StepEngine {
 				previousResults,
 				...(retryFeedback ? { retryFeedback } : {}),
 				...(step.kind ? { stepKind: step.kind } : {}),
+				...(agentDef ? { agent: { name: agentDef.name, ...(agentDef.description ? { description: agentDef.description } : {}) } } : {}),
 			});
 
 			this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);

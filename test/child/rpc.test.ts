@@ -91,6 +91,28 @@ describe("rpcChildFactory", () => {
 		expect(options.cwd).toBe("C:/work/project");
 	});
 
+	it("passes model, thinking, tools, and the agent system prompt as CLI flags", async () => {
+		const { factory, spawnCalls } = makeFactory();
+		await factory({
+			model: "claude-sonnet-4-5",
+			thinkingLevel: "high",
+			tools: ["read", "grep"],
+			systemPrompt: "You are a reviewer.",
+		});
+
+		const { args } = spawnCalls[0];
+		expect(args[args.indexOf("--model") + 1]).toBe("claude-sonnet-4-5");
+		expect(args[args.indexOf("--thinking") + 1]).toBe("high");
+		expect(args[args.indexOf("--tools") + 1]).toBe("read,grep");
+		expect(args[args.indexOf("--system-prompt") + 1]).toBe("You are a reviewer.");
+	});
+
+	it("omits --system-prompt when no agent prompt is set", async () => {
+		const { factory, spawnCalls } = makeFactory();
+		await factory({});
+		expect(spawnCalls[0].args).not.toContain("--system-prompt");
+	});
+
 	it("writes a pid record on spawn and exposes the pid on the handle", async () => {
 		const { factory, children, runsDir } = makeFactory();
 		const child = await factory({});

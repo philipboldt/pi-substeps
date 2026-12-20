@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -765,5 +765,143 @@ describe("step kinds (2.2)", () => {
 		engine.resetStepResult("s1");
 		await engine.runStep(2); // s2 depends on s1; cache gone → no stale section
 		expect(children[2].prompts[0]).not.toContain("Results of previous steps");
+	});
+});
+
+describe("per-step config + agent types (1.5/2.4)", () => {
+	/** Engine over a one-step plan with the given step input; records CreateChildOptions. */
+	function makeConfigEngine(
+		stepInput: Record<string, unknown>,
+		engineDeps: Record<string, unknown> = {},
+	) {
+		const plan = new PlanStore();
+		plan.setPlan("Goal", [{ title: "Do it", task: "Do the thing", ...stepInput } as never]);
+		const options: import("../src/child/types.ts").CreateChildOptions[] = [];
+		const children: FakeChild[] = [];
+		const engine = new StepEngine({
+			plan,
+			createChild: async (opts) => {
+				options.push(opts);
+				const child = new FakeChild();
+				children.push(child);
+				return child;
+			},
+			...engineDeps,
+		} as ConstructorParameters<typeof StepEngine>[0]);
+		return { engine, plan, options, children };
+	}
+
+	/** Write <root>/.pi/agents/<name>.md and return the root. */
+	function withAgentFile(root: string, name: string, content: string): string {
+		const agentsDir = join(root, ".pi", "agents");
+		mkdirSync(agentsDir, { recursive: true });
+		writeFileSync(join(agentsDir, `${name}.md`), content, "utf-8");
+		return root;
+	}
+
+	it("passes the engine defaults through when nothing overrides", async () => {
+		const root = mkdtempSync(join(tmpdir(), "substeps-cfg-"));
+		const { engine, options } = makeConfigEngine({ title: "Do it", task: "Do the thing" }, { model: "default-model", thinkingLevel: "low", cwd: root });
+		await engine.runStep(1);
+		expect(options[0].model).toBe("default-model");
+		expect(options[0].thinkingLevel).toBe("low");
+		expect(options[0].cwd).toBe(root);
+		expect(options[0].systemPrompt).toBeUndefined();
+	});
+
+	it("plan step fields beat engine defaults (model, thinking, tools, cwd)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "substeps-cfg-"));
+		const { engine, options } = makeConfigEngine(
+			{ title: "Do it", task: "Do the thing", model: "step-model", thinking: "high", tools: ["read"] },
+			{ model: "default-model", thinkingLevel: "low", cwd: root },
+		);
+		await engine.runStep(1);
+		expect(options[0].model).toBe("step-model");
+		expect(options[0].thinkingLevel).toBe("high");
+		expect(options[0].tools).toEqual(["read"]);
+		expect(options[0].cwd).toBe(root);
+	});
+
+	it("run params beat plan step fields (full precedence chain)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "substeps-cfg-"));
+		const { engine, options } = makeConfigEngine({ title: "Do it", task: "Do the thing", model: "step-model", thinking: "high" }, { model: "default-model" });
+		await engine.runStep(1, { model: "run-model", thinking: "medium", tools: ["bash"], cwd: root });
+		expect(options[0].model).toBe("run-model");
+		expect(options[0].thinkingLevel).toBe("medium");
+		expect(options[0].tools).toEqual(["bash"]);
+		expect(options[0].cwd).toBe(root);
+	});
+
+	it("agent fields sit between step fields and engine defaults", async () => {
+		const root = withAgentFile(
+			mkdtempSync(join(tmpdir(), "substeps-agent-")),
+			"reviewer",
+			"---\nname: reviewer\nmodel: agent-model\nthinking: xhigh\ntools: read, grep\n---\nAgent system prompt.\n",
+		);
+		// Agent beats engine default ...
+		const a = makeConfigEngine({ title: "Review", task: "Review it", agent: "reviewer" }, { model: "default-model", thinkingLevel: "low", cwd: root });
+		await a.engine.runStep(1);
+		expect(a.options[0].model).toBe("agent-model");
+		expect(a.options[0].thinkingLevel).toBe("xhigh");
+		expect(a.options[0].tools).toEqual(["read", "grep"]);
+
+		// ... but a plan step field beats the agent.
+		const b = makeConfigEngine({ title: "Review", task: "Review it", agent: "reviewer", model: "step-model" }, { cwd: root });
+		await b.engine.runStep(1);
+		expect(b.options[0].model).toBe("step-model");
+		// tools fall through to the agent (step has none).
+		expect(b.options[0].tools).toEqual(["read", "grep"]);
+	});
+
+	it("installs the agent system prompt and orients the prompt", async () => {
+		const root = withAgentFile(
+			mkdtempSync(join(tmpdir(), "substeps-agent-")),
+			"reviewer",
+			"---\nname: reviewer\ndescription: Reviews against the goal\n---\nYou are a meticulous reviewer.\n",
+		);
+		const { engine, options, children } = makeConfigEngine({ title: "Review", task: "Review it", agent: "reviewer" }, { cwd: root });
+		await engine.runStep(1);
+		expect(options[0].systemPrompt).toBe("You are a meticulous reviewer.");
+		expect(children[0].prompts[0]).toContain("## Agent: reviewer");
+		expect(children[0].prompts[0]).toContain("Reviews against the goal");
+	});
+
+	it("an agent without a body keeps the built-in prompt (no system prompt)", async () => {
+		const root = withAgentFile(mkdtempSync(join(tmpdir(), "substeps-agent-")), "plain", "---\nname: plain\nmodel: m\n---\n");
+		const { engine, options, children } = makeConfigEngine({ title: "Do it", task: "Do the thing", agent: "plain" }, { cwd: root });
+		await engine.runStep(1);
+		expect(options[0].model).toBe("m");
+		expect(options[0].systemPrompt).toBeUndefined();
+		expect(children[0].prompts[0]).toContain("## Agent: plain");
+	});
+
+	it("agent tools yield to the kind default order: run > step > agent > kind", async () => {
+		const root = withAgentFile(mkdtempSync(join(tmpdir(), "substeps-agent-")), "worker", "---\nname: worker\ntools: read\n---\n");
+		// Agent on a review step: agent tools beat the kind default.
+		const a = makeConfigEngine({ title: "Review", task: "Review it", kind: "review", agent: "worker" }, { cwd: root });
+		await a.engine.runStep(1);
+		expect(a.options[0].tools).toEqual(["read"]);
+		// No agent, review kind: the kind default applies.
+		const b = makeConfigEngine({ title: "Review", task: "Review it", kind: "review" }, {});
+		await b.engine.runStep(1);
+		expect(b.options[0].tools).toEqual(["read", "grep", "find", "ls", "bash"]);
+	});
+
+	it("an agent named on the step but missing on disk rejects before the spawn, with a clear error", async () => {
+		const { engine, options, plan } = makeConfigEngine({ title: "Do it", task: "Do the thing", agent: "ghost" }, { cwd: mkdtempSync(join(tmpdir(), "substeps-agent-")) });
+		// Pre-spawn rejection: no attempt consumed, step stays pending, tool result carries the message.
+		await expect(engine.runStep(1)).rejects.toThrow('names agent "ghost"');
+		await expect(engine.runStep(1)).rejects.toThrow(".pi/agents/ghost.md");
+		expect(plan.step("s1")?.status).toBe("pending");
+		expect(plan.step("s1")?.attempts).toBe(0);
+		expect(options).toHaveLength(0);
+	});
+
+	it("resolveAgent searches from the step's cwd (run param cwd)", async () => {
+		const root = withAgentFile(mkdtempSync(join(tmpdir(), "substeps-agent-")), "elsewhere", "---\nname: elsewhere\nmodel: found\n---\n");
+		const other = mkdtempSync(join(tmpdir(), "substeps-other-"));
+		const { engine, options } = makeConfigEngine({ title: "Do it", task: "Do the thing", agent: "elsewhere" }, { cwd: other });
+		await engine.runStep(1, { cwd: root });
+		expect(options[0].model).toBe("found");
 	});
 });

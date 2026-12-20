@@ -314,3 +314,43 @@ describe("step kinds (2.2)", () => {
 		expect(kindDefaultTools("research")).not.toContain("bash");
 	});
 });
+
+describe("per-step config fields (1.5) + agent (2.4)", () => {
+	it("setPlan/add carry model, thinking, tools, and agent onto steps", () => {
+		const store = new PlanStore();
+		store.setPlan("Goal", [
+			{ title: "Scout", task: "Map", model: "m1", thinking: "high", tools: ["read"], agent: "scout" },
+			{ title: "Build", task: "Build" },
+		]);
+		store.add([{ title: "Review", task: "Review", agent: "reviewer", thinking: "low" }]);
+		const s1 = store.step("s1")!;
+		expect(s1).toMatchObject({ model: "m1", thinking: "high", tools: ["read"], agent: "scout" });
+		expect(store.step("s2")).not.toHaveProperty("model");
+		expect(store.step("s2")).not.toHaveProperty("agent");
+		expect(store.step("s3")).toMatchObject({ agent: "reviewer", thinking: "low" });
+	});
+
+	it("editStep patches config fields and validates them", () => {
+		const store = new PlanStore();
+		store.setPlan("Goal", [{ title: "Do it", task: "Do" }]);
+		const outcome = store.editStep(1, { agent: " reviewer ", model: "m", thinking: "medium", tools: ["read", "bash"] });
+		expect(outcome.step).toMatchObject({ agent: "reviewer", model: "m", thinking: "medium", tools: ["read", "bash"] });
+		expect(() => store.editStep(1, { thinking: "bogus" as never })).toThrow(/unknown thinking level/);
+		expect(() => store.editStep(1, { agent: "  " })).toThrow(/non-empty agent/);
+		expect(() => store.editStep(1, { model: " " })).toThrow(/non-empty model/);
+		expect(() => store.editStep(1, { tools: ["read", ""] })).toThrow(/invalid tools/);
+	});
+
+	it("setPlan validates config fields on input", () => {
+		const store = new PlanStore();
+		expect(() => store.setPlan("Goal", [{ title: "A", task: "a", thinking: "MAX" as never }])).toThrow(/unknown thinking level/);
+		expect(() => store.setPlan("Goal", [{ title: "A", task: "a", agent: " " }])).toThrow(/non-empty agent/);
+	});
+
+	it("config fields survive serialize/restore (adopt)", () => {
+		const store = new PlanStore();
+		store.setPlan("Goal", [{ title: "A", task: "a", agent: "reviewer", model: "m", thinking: "low", tools: ["read"] }]);
+		const restored = PlanStore.restore(store.toJSON());
+		expect(restored.step("s1")).toMatchObject({ agent: "reviewer", model: "m", thinking: "low", tools: ["read"] });
+	});
+});

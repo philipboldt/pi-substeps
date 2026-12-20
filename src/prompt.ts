@@ -47,6 +47,12 @@ export interface StepPrompt {
 	retryFeedback?: { attempt: number; reason: string };
 	/** Step kind: work (default) | review | research. */
 	stepKind?: StepKind;
+	/**
+	 * Resolved agent type (PLAN.md 2.4): the step names an agent from
+	 * .pi/agents. Its system prompt reaches the child via CreateChildOptions;
+	 * the prompt only orients the child about its role/description.
+	 */
+	agent?: { name: string; description?: string };
 }
 
 export function buildStepPrompt(prompt: StepPrompt): string {
@@ -80,6 +86,16 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 			"",
 			"This is a read-only research step: gather and analyze information (read/grep/find/ls +",
 			"web tools), then report findings. No files are written and bash is not available.",
+		);
+	}
+
+	if (prompt.agent) {
+		parts.push(
+			"",
+			`## Agent: ${prompt.agent.name}`,
+			"",
+			`This step runs as the "${prompt.agent.name}" agent type (resolved from the project's .pi/agents directory); its agent system prompt is installed as your system prompt.`,
+			...(prompt.agent.description ? ["", prompt.agent.description] : []),
 		);
 	}
 
@@ -137,11 +153,12 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 	return parts.join("\n");
 }
 
-export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string; kind?: string }>): string {
+export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string; kind?: string; agent?: string }>): string {
 	return steps
 		.map((step) => {
 			const kind = step.kind && step.kind !== "work" ? ` [${step.kind}]` : "";
-			return `- [${step.status}] ${step.id}: ${step.title}${kind}`;
+			const agent = step.agent ? ` @${step.agent}` : "";
+			return `- [${step.status}] ${step.id}: ${step.title}${kind}${agent}`;
 		})
 		.join("\n");
 }

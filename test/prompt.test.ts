@@ -240,3 +240,41 @@ describe("step kinds in the prompt (2.2)", () => {
 		).toBe("- [done] s1: Build\n- [pending] s2: Review [review]\n- [pending] s3: Research [research]\n- [pending] s4: Legacy");
 	});
 });
+
+describe("agent section (2.4)", () => {
+	const base = {
+		goal: "G",
+		stepTitle: "Review it",
+		stepTask: "Do it",
+		stepNumber: 1,
+		stepCount: 1,
+		planOverview: "- [pending] s1: Review it",
+	};
+
+	it("includes the agent name + description when resolved", () => {
+		const prompt = buildStepPrompt({ ...base, agent: { name: "reviewer", description: "Reviews against the goal" } });
+		expect(prompt).toContain("## Agent: reviewer");
+		expect(prompt).toContain("Reviews against the goal");
+		expect(prompt).toContain('.pi/agents');
+	});
+
+	it("omits the description line when the agent has none", () => {
+		const prompt = buildStepPrompt({ ...base, agent: { name: "plain" } });
+		expect(prompt).toContain("## Agent: plain");
+		expect(prompt.split("## Agent: plain")[1].split("##")[0].trim().endsWith(".")).toBe(true);
+	});
+
+	it("is omitted entirely without an agent", () => {
+		const prompt = buildStepPrompt(base);
+		expect(prompt).not.toContain("## Agent:");
+	});
+});
+
+	it("the plan overview carries agent badges", () => {
+		const overview = buildPlanOverview([
+			{ id: "s1", title: "Scout", status: "done" },
+			{ id: "s2", title: "Review", status: "pending", kind: "review", agent: "reviewer" },
+		]);
+		expect(overview).toContain("- [pending] s2: Review [review] @reviewer");
+		expect(overview).toContain("- [done] s1: Scout");
+	});

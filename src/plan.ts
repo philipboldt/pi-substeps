@@ -20,6 +20,13 @@ export const STEP_KINDS = ["work", "review", "research"] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
 
 /**
+ * Thinking levels a step/plan/agent may request (PLAN.md 1.5). The pi CLI and
+ * SDK accept exactly these values (pi-coding-agent cli/args VALID_THINKING_LEVELS).
+ */
+export const STEP_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type StepThinkingLevel = (typeof STEP_THINKING_LEVELS)[number];
+
+/**
  * Default child tool allowlist per kind (PLAN.md 2.2). "work" has no entry
  * (pi's default tool selection applies); review is read-mostly but keeps
  * bash for verification runs; research is read + web only, no bash.
@@ -51,6 +58,14 @@ export interface PlanStep {
 	dependsOn?: string[];
 	/** Step kind: work (default) | review | research. */
 	kind?: StepKind;
+	/** Agent type name resolved from .pi/agents/<name>.md (PLAN.md 2.4). */
+	agent?: string;
+	/** Model override for this step's child (name or pattern). */
+	model?: string;
+	/** Thinking-level override for this step's child. */
+	thinking?: StepThinkingLevel;
+	/** Tool allowlist override for this step's child (beats the kind default). */
+	tools?: string[];
 }
 
 export interface Plan {
@@ -76,6 +91,14 @@ export interface PlanStepInput {
 	dependsOn?: string[];
 	/** Step kind: work (default) | review | research. */
 	kind?: StepKind;
+	/** Agent type name (.pi/agents/<name>.md; PLAN.md 2.4). */
+	agent?: string;
+	/** Model override for this step's child. */
+	model?: string;
+	/** Thinking-level override for this step's child. */
+	thinking?: StepThinkingLevel;
+	/** Tool allowlist override for this step's child. */
+	tools?: string[];
 }
 
 /** Field patch for editStep; at least one field must be present. */
@@ -84,6 +107,10 @@ export interface PlanStepPatch {
 	task?: string;
 	dependsOn?: string[];
 	kind?: StepKind;
+	agent?: string;
+	model?: string;
+	thinking?: StepThinkingLevel;
+	tools?: string[];
 }
 
 /** Result of a PlanStore mutation: the plan plus whether the target step was reset. */
@@ -124,6 +151,7 @@ export class PlanStore {
 			attempts: 0,
 			...(step.dependsOn !== undefined ? { dependsOn: [...step.dependsOn] } : {}),
 			...(step.kind !== undefined ? { kind: step.kind } : {}),
+			...stepConfigFields(step),
 		}));
 		this.#resolveDependencies(built, built);
 
@@ -154,6 +182,7 @@ export class PlanStore {
 			attempts: 0,
 			...(step.dependsOn !== undefined ? { dependsOn: [...step.dependsOn] } : {}),
 			...(step.kind !== undefined ? { kind: step.kind } : {}),
+			...stepConfigFields(step),
 		}));
 		plan.steps.push(...built);
 		this.#resolveDependencies(built, plan.steps);
@@ -241,8 +270,37 @@ export class PlanStore {
 			}
 			step.dependsOn = resolved;
 		}
-		if (patch.title === undefined && patch.task === undefined && patch.kind === undefined && patch.dependsOn === undefined) {
-			throw new Error("editStep needs at least one of title, task, dependsOn, or kind");
+		if (patch.agent !== undefined) {
+			if (!patch.agent || patch.agent.trim().length === 0) throw new Error(`Step "${step.title}" needs a non-empty agent name`);
+			step.agent = patch.agent.trim();
+		}
+		if (patch.model !== undefined) {
+			if (!patch.model || patch.model.trim().length === 0) throw new Error(`Step "${step.title}" needs a non-empty model`);
+			step.model = patch.model.trim();
+		}
+		if (patch.thinking !== undefined) {
+			if (!(STEP_THINKING_LEVELS as readonly string[]).includes(patch.thinking)) {
+				throw new Error(`Step "${step.title}" has unknown thinking level "${patch.thinking}" (expected ${STEP_THINKING_LEVELS.join(" | ")})`);
+			}
+			step.thinking = patch.thinking;
+		}
+		if (patch.tools !== undefined) {
+			for (const tool of patch.tools) {
+				if (typeof tool !== "string" || tool.trim().length === 0) throw new Error(`Step "${step.title}" has an invalid tools entry`);
+			}
+			step.tools = patch.tools.map((tool) => tool.trim());
+		}
+		if (
+			patch.title === undefined &&
+			patch.task === undefined &&
+			patch.kind === undefined &&
+			patch.dependsOn === undefined &&
+			patch.agent === undefined &&
+			patch.model === undefined &&
+			patch.thinking === undefined &&
+			patch.tools === undefined
+		) {
+			throw new Error("editStep needs at least one of title, task, dependsOn, kind, agent, model, thinking, or tools");
 		}
 		const resetResult = step.status !== "done";
 		this.#bump();
@@ -422,6 +480,26 @@ export class PlanStore {
 function validateStepInput(step: PlanStepInput): void {
 	if (!step.title || step.title.trim().length === 0) throw new Error("Every step needs a title");
 	if (!step.task || step.task.trim().length === 0) throw new Error(`Step "${step.title}" needs a task`);
+	if (step.agent !== undefined && (!step.agent || step.agent.trim().length === 0)) throw new Error(`Step "${step.title}" needs a non-empty agent name`);
+	if (step.model !== undefined && (!step.model || step.model.trim().length === 0)) throw new Error(`Step "${step.title}" needs a non-empty model`);
+	if (step.thinking !== undefined && !(STEP_THINKING_LEVELS as readonly string[]).includes(step.thinking)) {
+		throw new Error(`Step "${step.title}" has unknown thinking level "${step.thinking}" (expected ${STEP_THINKING_LEVELS.join(" | ")})`);
+	}
+	if (step.tools !== undefined) {
+		for (const tool of step.tools) {
+			if (typeof tool !== "string" || tool.trim().length === 0) throw new Error(`Step "${step.title}" has an invalid tools entry`);
+		}
+	}
+}
+
+/** Optional per-step config fields carried onto a freshly built step. */
+function stepConfigFields(step: PlanStepInput): Pick<PlanStep, "agent" | "model" | "thinking" | "tools"> | Record<string, never> {
+	return {
+		...(step.agent !== undefined ? { agent: step.agent.trim() } : {}),
+		...(step.model !== undefined ? { model: step.model.trim() } : {}),
+		...(step.thinking !== undefined ? { thinking: step.thinking } : {}),
+		...(step.tools !== undefined ? { tools: step.tools.map((tool) => tool.trim()) } : {}),
+	};
 }
 
 /** Highest numeric suffix among step ids ("s7" → 7); 0 when none parses. */
