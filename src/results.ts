@@ -1,0 +1,256 @@
+/**
+ * Durable step-result artifacts: every settled step is persisted as
+ * <resultsDir>/<sessionId>/<stepId>-<attempt>.md with the full report plus
+ * the activity log (JSONL lines). The tool result keeps its 8k preview but
+ * always names the artifact path; the substeps_result tool reads stored
+ * reports back with bounded, byte-offset-paginated pages (subagents-ex
+ * pattern). Write/read/prune are best-effort and never throw on writes;
+ * reads throw plain errors the tool layer turns into error results.
+ */
+
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { StepActivity } from "./engine.ts";
+
+/** Cap of activity-log lines embedded per artifact (most recent kept). */
+export const RESULT_ACTIVITY_LIMIT = 2000;
+
+/** Default page size of readResultPage (UTF-8 bytes), like subagents-ex. */
+export const RESULT_PAGE_DEFAULT_BYTES = 4096;
+
+/** Maximum page size of readResultPage (UTF-8 bytes). */
+export const RESULT_PAGE_MAX_BYTES = 16 * 1024;
+
+/** Default age for result artifacts before they get pruned: 7 days. */
+export const RESULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** File name pattern of step-result artifacts: s1-2.md (stepId 1, attempt 2). */
+const RESULT_FILE_RE = /^s\d+-\d+\.md$/;
+
+/** Session-id dir segment: keep filesystem-safe characters only. */
+export function sanitizeSessionId(sessionId: string): string {
+	const cleaned = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 128);
+	return cleaned.length > 0 ? cleaned : "current";
+}
+
+/** Directory of a session's result artifacts. */
+export function resultDir(resultsDir: string, sessionId: string): string {
+	return join(resultsDir, sanitizeSessionId(sessionId));
+}
+
+/** Artifact path of one step attempt. */
+export function resultFilePath(resultsDir: string, sessionId: string, stepId: string, attempt: number): string {
+	return join(resultDir(resultsDir, sessionId), `${stepId}-${attempt}.md`);
+}
+
+export interface ResultArtifactInput {
+	resultsDir: string;
+	sessionId: string;
+	stepId: string;
+	stepTitle: string;
+	task: string;
+	attempt: number;
+	status: string;
+	startedAt: number;
+	endedAt?: number;
+	childPid?: number;
+	text: string;
+	error?: string;
+	activities: StepActivity[];
+}
+
+/**
+ * Persist one settled step as a Markdown artifact (report + JSONL activity
+ * log). Best-effort: returns the path on success, undefined when the write
+ * fails (read-only fs, race, ...). Never throws.
+ */
+export function writeResultArtifact(input: ResultArtifactInput): string | undefined {
+	const filePath = resultFilePath(input.resultsDir, input.sessionId, input.stepId, input.attempt);
+	const durationMs = input.endedAt != null ? input.endedAt - input.startedAt : undefined;
+	const activities = input.activities.slice(-RESULT_ACTIVITY_LIMIT);
+	const lines: string[] = [
+		`# Substeps step result: ${input.stepId} — ${input.stepTitle}`,
+		"",
+		`- step: ${input.stepId}`,
+		`- attempt: ${input.attempt}`,
+		`- status: ${input.status}`,
+		`- startedAt: ${new Date(input.startedAt).toISOString()}`,
+		...(input.endedAt != null ? [`- endedAt: ${new Date(input.endedAt).toISOString()}`] : []),
+		...(durationMs != null ? [`- durationMs: ${durationMs}`] : []),
+		...(input.childPid != null ? [`- childPid: ${input.childPid}`] : []),
+		"",
+		"## Task",
+		"",
+		input.task,
+		"",
+		"## Report",
+		"",
+		input.text.trim() || "(no final report from subagent)",
+	];
+	if (input.error) lines.push("", "## Error", "", input.error);
+	lines.push("", "## Activity log", "", "```jsonl");
+	for (const activity of activities) lines.push(JSON.stringify(activity));
+	lines.push("```", "");
+	try {
+		mkdirSync(join(input.resultsDir, sanitizeSessionId(input.sessionId)), { recursive: true });
+		writeFileSync(filePath, lines.join("\n"), "utf8");
+		return filePath;
+	} catch {
+		/* artifacts are best-effort */
+		return undefined;
+	}
+}
+
+export interface ResultFileInfo {
+	stepId: string;
+	attempt: number;
+	path: string;
+	mtimeMs: number;
+}
+
+/**
+ * List stored result artifacts for one session: newest attempt per step
+ * first. Returns [] when the dir is missing/unreadable.
+ */
+export function listResultFiles(resultsDir: string, sessionId: string): ResultFileInfo[] {
+	const dir = resultDir(resultsDir, sessionId);
+	const out: ResultFileInfo[] = [];
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return out;
+	}
+	for (const name of names) {
+		const match = name.match(/^s(\d+)-(\d+)\.md$/);
+		if (!match) continue;
+		const filePath = join(dir, name);
+		let mtimeMs = 0;
+		try {
+			mtimeMs = statSync(filePath).mtimeMs;
+		} catch {
+			continue; // vanished mid-scan
+		}
+		out.push({ stepId: `s${match[1]}`, attempt: Number(match[2]), path: filePath, mtimeMs });
+	}
+	out.sort((a, b) => b.attempt - a.attempt || a.stepId.localeCompare(b.stepId, "en", { numeric: true }));
+	return out;
+}
+
+/**
+ * Resolve the artifact file for a step: explicit attempt, else the highest
+ * stored one. Throws when the step has no stored artifact (yet).
+ */
+export function resolveResultFile(resultsDir: string, sessionId: string, stepId: string, attempt?: number): ResultFileInfo {
+	const files = listResultFiles(resultsDir, sessionId).filter((file) => file.stepId === stepId);
+	if (attempt != null) {
+		const exact = files.find((file) => file.attempt === attempt);
+		if (!exact) throw new Error(`No stored result for ${stepId} attempt ${attempt}. Use substeps_status to see steps.`);
+		return exact;
+	}
+	const latest = files[0];
+	if (!latest) throw new Error(`No stored result for ${stepId} yet. Run the step with substeps_step first.`);
+	return latest;
+}
+
+export interface ResultPageOptions {
+	/** Explicit attempt; default: the latest stored one. */
+	attempt?: number;
+	/** UTF-8 byte offset; default 0. */
+	offset?: number;
+	/** Page size in UTF-8 bytes; default 4096, max 16384. */
+	limit?: number;
+}
+
+export interface ResultPage {
+	stepId: string;
+	attempt: number;
+	path: string;
+	offset: number;
+	totalBytes: number;
+	text: string;
+	/** Byte offset of the next page; absent when the file is fully read. */
+	nextOffset?: number;
+}
+
+/**
+ * Read one bounded page of a stored step result (UTF-8 byte offsets, like
+ * subagents-ex' subagent_run_output). Follow `nextOffset` until absent.
+ */
+export function readResultPage(resultsDir: string, sessionId: string, stepId: string, options: ResultPageOptions = {}): ResultPage {
+	const offset = options.offset ?? 0;
+	const limit = options.limit ?? RESULT_PAGE_DEFAULT_BYTES;
+	if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Result offset must be a nonnegative safe integer");
+	if (!Number.isSafeInteger(limit) || limit < 1 || limit > RESULT_PAGE_MAX_BYTES) {
+		throw new Error(`Result limit must be an integer from 1 to ${RESULT_PAGE_MAX_BYTES}`);
+	}
+	const file = resolveResultFile(resultsDir, sessionId, stepId, options.attempt);
+	let buffer: Buffer;
+	try {
+		buffer = readFileSync(file.path);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") throw new Error(`Result file for ${stepId} attempt ${file.attempt} vanished: ${file.path}`);
+		throw error;
+	}
+	const totalBytes = buffer.byteLength;
+	if (offset > totalBytes) throw new Error(`Result offset ${offset} exceeds file size ${totalBytes}`);
+	const end = Math.min(totalBytes, offset + limit);
+	const text = buffer.subarray(offset, end).toString("utf8");
+	return {
+		stepId: file.stepId,
+		attempt: file.attempt,
+		path: file.path,
+		offset,
+		totalBytes,
+		text,
+		...(end < totalBytes ? { nextOffset: end } : {}),
+	};
+}
+
+/**
+ * Prune aged result artifacts: delete <resultsDir>/<sessionId>/*.md files
+ * older than maxAgeMs (default 7 days) and any session dirs left empty.
+ * Best-effort, never throws. Returns the deleted paths.
+ */
+export function pruneResults(resultsDir: string, opts: { now?: number; maxAgeMs?: number } = {}): string[] {
+	const removed: string[] = [];
+	const now = opts.now ?? Date.now();
+	const maxAgeMs = opts.maxAgeMs ?? RESULT_MAX_AGE_MS;
+	let sessions: string[];
+	try {
+		sessions = readdirSync(resultsDir);
+	} catch {
+		return removed; // no results dir (yet): nothing to prune
+	}
+	for (const session of sessions) {
+		const dir = join(resultsDir, session);
+		let names: string[];
+		try {
+			if (!statSync(dir).isDirectory()) continue;
+			names = readdirSync(dir);
+		} catch {
+			continue;
+		}
+		for (const name of names) {
+			if (!RESULT_FILE_RE.test(name)) continue;
+			const filePath = join(dir, name);
+			try {
+				const stat = statSync(filePath);
+				if (now - stat.mtimeMs > maxAgeMs) {
+					rmSync(filePath, { force: true });
+					removed.push(join(session, name));
+				}
+			} catch {
+				/* vanished mid-sweep or stat failed: fine */
+			}
+		}
+		// Drop the session dir when pruning emptied it.
+		try {
+			if (readdirSync(dir).length === 0) rmSync(dir, { recursive: true, force: true });
+		} catch {
+			/* best-effort */
+		}
+	}
+	return removed;
+}

@@ -12,15 +12,18 @@
  * in tools/, the rendering surfaces in ui/.
  */
 
+import { dirname } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { reconcileOrphans } from "./child/records.ts";
+import { pruneRunLogs, reconcileOrphans } from "./child/records.ts";
 import { rpcChildFactory } from "./child/rpc.ts";
 import { sdkChildFactory } from "./child/sdk.ts";
 import type { ChildFactory } from "./child/types.ts";
-import { childBackend, type ChildBackend, runsDir } from "./config.ts";
+import { childBackend, type ChildBackend, resultsDir, runsDir } from "./config.ts";
 import { StepEngine } from "./engine.ts";
 import { PlanStore, type Plan } from "./plan.ts";
+import { pruneResults } from "./results.ts";
 import { createSubstepsPlanTool } from "./tools/plan.ts";
+import { createSubstepsResultTool } from "./tools/result.ts";
 import { createSubstepsStatusTool } from "./tools/status.ts";
 import { createSubstepsStepTool } from "./tools/step.ts";
 import { renderStatus } from "./ui/render.ts";
@@ -56,13 +59,23 @@ export interface SubstepsExtensionOptions {
 	reconcileKill?: (pid: number) => void | Promise<void>;
 	/** Ancestor check for orphan reconciliation (tests); default ppid-chain walk. */
 	isAncestor?: (pid: number) => boolean;
+	/** Results artifact root for step-result persistence (tests); default config resultsDir(). */
+	resultsDir?: string;
+	/** Session id for the results/<sessionId> dir (tests); default: captured at session_start. */
+	sessionId?: string;
 }
 
 export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExtensionOptions = {}): void {
 	const plan = new PlanStore();
+	const resolvedResultsDir = options.resultsDir ?? resultsDir();
+	// Captured at session_start; tests may pin it via options.sessionId.
+	let sessionId = options.sessionId;
+	const getSessionId = (): string | undefined => sessionId;
 	const engine = new StepEngine({
 		plan,
 		createChild: options.createChild ?? resolveChildFactory(),
+		resultsDir: resolvedResultsDir,
+		getSessionId,
 		onPlanChanged: (store) => {
 			try {
 				pi.appendEntry(PLAN_ENTRY_TYPE, store.toJSON());
@@ -86,6 +99,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 	pi.registerTool(createSubstepsPlanTool({ plan, engine, persist }) as never);
 	pi.registerTool(createSubstepsStatusTool({ plan, engine, persist }) as never);
 	pi.registerTool(createSubstepsStepTool({ plan, engine, persist }) as never);
+	pi.registerTool(createSubstepsResultTool({ plan, engine, persist, resultsDir: resolvedResultsDir, getSessionId }) as never);
 
 	// --- /substeps command ---------------------------------------------------
 
@@ -146,6 +160,12 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 
 	pi.on("session_start", async (_event, ctx) => {
 		const sessionStartedAt = Date.now();
+		// Capture the session id for results/<sessionId>/ artifact dirs.
+		try {
+			sessionId = (ctx.sessionManager as { getSessionId?: () => string } | undefined)?.getSessionId?.() ?? sessionId;
+		} catch {
+			// Keep whatever we had (options.sessionId or undefined → "current").
+		}
 		try {
 			const entries = ctx.sessionManager.getBranch();
 			for (let i = entries.length - 1; i >= 0; i--) {
@@ -179,6 +199,16 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 			});
 		} catch {
 			// Reconciliation must never break session start.
+		}
+
+		// Prune aged artifacts/logs at boot (best-effort, never throws):
+		// step-result artifacts older than 7 days, plus the watch logs
+		// (run-*.jsonl) that pile up in the runs-dir root.
+		try {
+			pruneResults(resolvedResultsDir);
+			pruneRunLogs(dirname(options.runsDir ?? runsDir()));
+		} catch {
+			// Pruning must never break session start.
 		}
 	});
 }

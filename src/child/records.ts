@@ -8,12 +8,17 @@
 
 import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { runsDir as configRunsDir } from "../config.ts";
+import { resultsDir as configResultsDir, runsDir as configRunsDir } from "../config.ts";
 import { defaultIsAlive, defaultIsAncestor, killTree } from "./process.ts";
 
 /** Default runs directory for pid records (orphan reconciliation input); PI_SUBSTEPS_RUNS_DIR overrides. */
 export function defaultRunsDir(): string {
 	return configRunsDir();
+}
+
+/** Default results directory for step-result artifacts (same env/override pattern as runs). */
+export function defaultResultsDir(): string {
+	return configResultsDir();
 }
 
 /** Path of the pid record file for a pid within `runsDir`. */

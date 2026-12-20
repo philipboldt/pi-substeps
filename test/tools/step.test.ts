@@ -1,0 +1,258 @@
+/**
+ * substeps_step tool tests: TUI inline chat-window progress (nothing under
+ * the input line, no external window, no chat notify spam), non-TUI RPC
+ * progress channel, final details, and ANSI-safe renderResult output.
+ */
+
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { describe, expect, it } from "vitest";
+import type { ChildEvent, ChildHandle } from "../../src/child/types.ts";
+import { StepEngine } from "../../src/engine.ts";
+import { PlanStore } from "../../src/plan.ts";
+import { createSubstepsStepTool } from "../../src/tools/step.ts";
+import { fakeCtx, mockPi } from "../helpers/mock-pi.ts";
+
+/** Fake child that emits events synchronously inside prompt() before settling. */
+function makeSyncChild(events: ChildEvent[], pid = 4321): ChildHandle {
+	const listeners = new Set<(event: ChildEvent) => void>();
+	return {
+		pid,
+		async prompt() {
+			for (const e of events) {
+				for (const l of listeners) l(e);
+			}
+			for (const l of listeners) l({ type: "agent_settled" });
+		},
+		async abort() {},
+		getLastAssistantText() {
+			return "Done report.";
+		},
+		subscribe(listener) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+		dispose() {},
+	};
+}
+
+function makeStepTool(events: ChildEvent[], pid = 4321) {
+	const { pi, tools } = mockPi();
+	const plan = new PlanStore();
+	plan.setPlan("Ship it", [{ title: "Top news", task: "Research" }]);
+	const engine = new StepEngine({
+		plan,
+		createChild: async () => makeSyncChild(events, pid),
+	});
+	pi.registerTool(createSubstepsStepTool({ plan, engine, persist: () => {} }) as never);
+	return { tool: tools.get("substeps_step")!.definition, engine, plan };
+}
+
+describe("substeps_step TUI vs non-TUI progress", () => {
+	const sampleEvents: ChildEvent[] = [
+		{ type: "tool_execution_start", toolName: "bash", args: { command: "npm test" } },
+		{ type: "tool_execution_end", toolName: "bash", isError: false, result: { content: [{ type: "text", text: "all green" }] } },
+		{ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "checking results" } },
+		{ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Summary ready." } },
+		{ type: "turn_end" },
+	];
+
+	it("in TUI auto mode, renders live progress inline in the chat window (no below-editor widget, no chat notify spam)", async () => {
+		const { tool } = makeStepTool(sampleEvents, 25748);
+		const notifications: Array<{ message: string; level?: string }> = [];
+		const widgetOps: Array<{ key: string }> = [];
+		const updates: Array<{ details: Record<string, unknown> }> = [];
+
+		const ctx = {
+			mode: "tui",
+			cwd: "C:/tmp/project",
+			ui: {
+				notify: (message: string, level?: string) => notifications.push({ message, level }),
+				setWidget: (key: string) => widgetOps.push({ key }),
+				custom: () => Promise.resolve(undefined),
+			},
+		} as never;
+
+		const result = await tool.execute(
+			"tc1",
+			{ step: 1, watch: "auto" },
+			undefined,
+			(update: { details: Record<string, unknown> }) => updates.push(update),
+			ctx,
+		);
+
+		// Nothing mounted below the input line.
+		expect(widgetOps).toEqual([]);
+		// Zero ctx.ui.notify lines in TUI (no lingering 's1 · thinking...' in chat).
+		expect(notifications).toEqual([]);
+		// Progressive updates stream live trace inline in the chat window's tool block.
+		expect(updates.length).toBeGreaterThan(0);
+		expect(updates.every((u) => u.details.inlineLive === true)).toBe(true);
+		// Final details retain stepTitle, pid, activityCount, and activities for Ctrl+O.
+		expect(result.details.stepId).toBe("s1");
+		expect(result.details.stepTitle).toBe("Top news");
+		expect(result.details.pid).toBe(25748);
+		expect(result.details.activityCount).toBeGreaterThan(0);
+		expect(Array.isArray(result.details.activities)).toBe(true);
+	});
+
+	it("in non-TUI (RPC/print) mode, still emits live progress notify lines", async () => {
+		const { tool } = makeStepTool(sampleEvents, 25748);
+		const { ctx, notifications } = fakeCtx({ mode: "rpc" });
+
+		await tool.execute("tc1", { step: 1, watch: "auto" }, undefined, undefined, ctx);
+
+		expect(notifications.some((n) => n.message.startsWith("s1 · "))).toBe(true);
+		expect(notifications.some((n) => n.message.includes("bash"))).toBe(true);
+	});
+
+	it("never opens an external watch window or below-editor widget even for legacy watch:'window'", async () => {
+		const { tool } = makeStepTool(sampleEvents, 25748);
+		const notifications: Array<{ message: string; level?: string }> = [];
+		const widgetOps: Array<{ key: string }> = [];
+		const updates: Array<{ details: Record<string, unknown> }> = [];
+
+		const ctx = {
+			mode: "tui",
+			cwd: "C:/tmp/project",
+			ui: {
+				notify: (message: string, level?: string) => notifications.push({ message, level }),
+				setWidget: (key: string) => widgetOps.push({ key }),
+				custom: () => Promise.resolve(undefined),
+			},
+		} as never;
+
+		await tool.execute(
+			"tc1",
+			{ step: 1, watch: "window" },
+			undefined,
+			(update: { details: Record<string, unknown> }) => updates.push(update),
+			ctx,
+		);
+
+		expect(widgetOps).toEqual([]);
+		expect(notifications).toEqual([]);
+		expect(updates.some((u) => u.details.inlineLive === true)).toBe(true);
+	});
+});
+
+describe("substeps_step renderResult", () => {
+	const ansiTheme = {
+		fg: (_color: string, text: string) => `\x1b[38;2;160;160;160m${text}\x1b[39m`,
+	};
+	const plainTheme = {
+		fg: (_color: string, text: string) => text,
+	};
+
+	it("renders live activities inline in the chat window while running (inlineLive: true)", () => {
+		const { tool } = makeStepTool([]);
+		const component = tool.renderResult(
+			{
+				content: [{ type: "text", text: "" }],
+				details: {
+					stepId: "s1",
+					stepTitle: "Top news",
+					status: "running",
+					durationMs: 12_000,
+					pid: 25748,
+					activityCount: 3,
+					inlineLive: true,
+					activities: [
+						{ kind: "note", label: "Prompt sent" },
+						{ kind: "tool_start", label: "$ npm test" },
+						{ kind: "text", label: "Running" },
+					],
+				},
+			},
+			{ expanded: false, isPartial: true },
+			plainTheme,
+		);
+
+		const lines = component.render(120);
+		expect(lines).toHaveLength(4);
+		expect(lines[0]).toContain("substep s1 · Top news · running · 12s · pid 25748 (Ctrl+O to expand)");
+		expect(lines[2]).toContain("› $ npm test");
+		expect(lines[3]).toContain("❯ Running");
+	});
+
+	it("renders a single compact status line while running when watch:false (inlineLive: false)", () => {
+		const { tool } = makeStepTool([]);
+		const component = tool.renderResult(
+			{
+				content: [{ type: "text", text: "" }],
+				details: {
+					stepId: "s1",
+					stepTitle: "Top news",
+					status: "running",
+					durationMs: 12_000,
+					pid: 25748,
+					activityCount: 3,
+					inlineLive: false,
+					activities: [{ kind: "tool_start", label: "$ npm test" }],
+				},
+			},
+			{ expanded: false, isPartial: true },
+			plainTheme,
+		);
+
+		const lines = component.render(120);
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("substep s1 · Top news · running · 12s · 3 items · pid 25748 (Ctrl+O to expand)");
+	});
+
+	it("separates (Ctrl+O to expand) with a space and expands activities cleanly on Ctrl+O", () => {
+		const { tool } = makeStepTool([]);
+		const result = {
+			content: [{ type: "text", text: "" }],
+			details: {
+				stepId: "s1",
+				stepTitle: "Top news",
+				status: "done",
+				durationMs: 8_000,
+				pid: 25748,
+				activityCount: 2,
+				activities: [
+					{ kind: "tool_start", label: "pi_search FC Bayern" },
+					{ kind: "tool_end", label: "✓ pi_search: found news" },
+				],
+			},
+		};
+
+		const collapsed = tool.renderResult(result, { expanded: false, isPartial: false }, plainTheme).render(120);
+		expect(collapsed).toHaveLength(1);
+		expect(collapsed[0]).toContain("8s · 2 items · pid 25748 (Ctrl+O to expand)");
+		expect(collapsed[0]).not.toMatch(/8s\(Ctrl\+O/);
+
+		const expanded = tool.renderResult(result, { expanded: true, isPartial: false }, plainTheme).render(120);
+		expect(expanded).toHaveLength(3);
+		expect(expanded[1]).toContain("› pi_search FC Bayern");
+		expect(expanded[2]).toContain("↳ ✓ pi_search: found news");
+	});
+
+	it("truncates ANSI-styled lines by visible width and keeps streaming tail visible", () => {
+		const { tool } = makeStepTool([]);
+		const tail = "END_OF_STREAM";
+		const component = tool.renderResult(
+			{
+				content: [{ type: "text", text: "" }],
+				details: {
+					stepId: "s1",
+					stepTitle: "Top news",
+					status: "running",
+					durationMs: 5_000,
+					inlineLive: true,
+					activityCount: 1,
+					activities: [{ kind: "text", label: "x".repeat(120) + tail }],
+				},
+			},
+			{ expanded: false, isPartial: true },
+			ansiTheme,
+		);
+
+		const lines = component.render(70);
+		expect(lines).toHaveLength(2);
+		for (const line of lines) {
+			expect(visibleWidth(line)).toBeLessThanOrEqual(70);
+		}
+		expect(lines[1]).toContain(tail);
+	});
+});

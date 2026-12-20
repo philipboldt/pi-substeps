@@ -37,4 +37,4 @@ export interface CreateChildOptions {
 export type ChildFactory = (options: CreateChildOptions) => Promise<ChildHandle>;
 
 /** Tools this extension registers; children get them excluded to avoid recursion. */
-export const SUBSTEPS_TOOL_NAMES = ["substeps_plan", "substeps_status", "substeps_step"];
+export const SUBSTEPS_TOOL_NAMES = ["substeps_plan", "substeps_status", "substeps_step", "substeps_result"];

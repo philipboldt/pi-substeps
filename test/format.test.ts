@@ -1,3 +1,4 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { describeChildEvent, formatDuration, formatToolCall, renderSubstepWidgetLines, statusIcon, truncateText } from "../src/format.ts";
 
@@ -15,8 +16,9 @@ describe("formatToolCall", () => {
 		expect(formatToolCall("ls", { path: "src" })).toBe("ls src");
 	});
 
-	it("formats unknown tools with first string arg", () => {
+	it("formats unknown tools with semantic keys first, then first string arg", () => {
 		expect(formatToolCall("websearch", { query: "pi docs", limit: 5 })).toBe("websearch pi docs");
+		expect(formatToolCall("pi_search", { language: "de", query: "FC Bayern news" })).toBe("pi_search FC Bayern news");
 		expect(formatToolCall("mystery", {})).toBe("mystery");
 	});
 
@@ -142,5 +144,49 @@ describe("renderSubstepWidgetLines", () => {
 	it("omits the pid segment when the child exposes none", () => {
 		const lines = renderSubstepWidgetLines(base, theme, 120);
 		expect(lines[0]).not.toContain("pid");
+	});
+	it("preserves full visible width with ANSI colors and never leaks unclosed codes", () => {
+		const ansiTheme = { fg: (_c: string, t: string) => `\x1b[38;2;140;140;140m${t}\x1b[39m` };
+		const longEnd = "TAIL_MARKER_END";
+		const lines = renderSubstepWidgetLines(
+			{
+				...base,
+				activities: [
+					{ kind: "tool_start", label: "pi_search FC Bayern news" },
+					{ kind: "tool_end", label: "✓ pi_search: found ten headlines" },
+					{ kind: "thinking", label: "line1\nline2\n" + "a".repeat(120) + longEnd },
+					{ kind: "text", label: "first line\nsecond line " + "b".repeat(120) + longEnd },
+				],
+			},
+			ansiTheme,
+			80,
+		);
+		expect(lines).toHaveLength(5);
+		for (const line of lines) {
+			expect(line).not.toContain("\n");
+			expect(visibleWidth(line)).toBeLessThanOrEqual(80);
+		}
+		// No wide-glyph overlap on tool_start and no double checkmark on tool_end.
+		expect(lines[1]).toContain("›");
+		expect(lines[2]).toContain("↳");
+		expect(lines[2]).not.toContain("✓ ✓");
+		// Live tail of both thinking and text stays visible right up to the edge.
+		expect(lines[3]).toContain(longEnd);
+		expect(lines[4]).toContain(longEnd);
+	});
+	it("skips whitespace-only activities so blank rows are never rendered", () => {
+		const lines = renderSubstepWidgetLines(
+			{
+				...base,
+				activities: [
+					{ kind: "note", label: "Prompt sent" },
+					{ kind: "text", label: "\n   \t\n" },
+				],
+			},
+			theme,
+			100,
+		);
+		expect(lines).toHaveLength(2);
+		expect(lines[1]).toContain("Prompt sent");
 	});
 });

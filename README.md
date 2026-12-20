@@ -75,6 +75,7 @@ of truth; the channel is pure observability.
 | `substeps_plan` | `{ goal, steps: [{title, task}] }` — store/replace the plan |
 | `substeps_status` | Plan + step statuses + active/last run |
 | `substeps_step` | `{ step, task?, context?, watch? }` — run one step with a fresh subagent |
+| `substeps_result` | `{ step, attempt?, offset?, limit? }` — read a stored step report back (paginated) |
 
 ## Commands & shortcuts
 
@@ -83,10 +84,11 @@ of truth; the channel is pure observability.
   text, tool calls, final report. `↑/↓` scroll, `End` follows the tail, `Esc/q` closes.
 - `/substeps clear` — clear the plan
 
-While a step runs, the live trace appears **below the editor** (TUI, `watch: "auto"`);
-the overlay above is for explicit inspection (`/substeps watch`, **alt+w**, or
-`watch: "overlay"`), and `watch: "window"` mirrors the stream into a separate terminal
-window. `watch: false` skips live visibility entirely.
+While a step runs, the live trace appears **inline in the chat window** inside
+the `substeps_step` tool block (`watch: "auto"`, nothing below the input line);
+the overlay is for explicit full inspection (`/substeps watch`, **alt+w**, or
+`watch: "overlay"`). `watch: false` shows only the compact status header while
+running. No separate terminal window is opened.
 
 ## Persistence
 
@@ -94,9 +96,18 @@ The plan is appended to the session as a custom entry (`substeps-plan`) and rest
 session start (newest entry wins). Steps left `running` by a crash are recovered to
 `pending`.
 
+Every settled step is additionally persisted as a durable result artifact
+(`<tmpdir>/pi-substeps/results/<sessionId>/<stepId>-<attempt>.md` — override with
+`PI_SUBSTEPS_RESULTS_DIR`) containing the full report plus the activity log as JSONL.
+The `substeps_step` tool result keeps its 8k-char preview but always names the artifact
+path; `substeps_result { step: "s1" }` reads stored reports back with bounded,
+byte-offset-paginated pages (`nextOffset`). Artifacts older than 7 days are pruned at
+boot.
+
 ## Recursion guard
 
-Child subagents get `substeps_plan`, `substeps_status`, and `substeps_step` excluded, so a
+Child subagents get `substeps_plan`, `substeps_status`, `substeps_step`, and `substeps_result`
+excluded, so a
 subagent cannot spawn subagents.
 
 ## Development

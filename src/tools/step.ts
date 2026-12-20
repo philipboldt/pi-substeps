@@ -1,16 +1,18 @@
 /**
  * substeps_step tool: runs one plan step with a fresh subagent (clean
- * context). Owns the watch-mode switch (none/widget/overlay/window), the
- * live widget, the progress emitter, and the live result rendering.
+ * context). Owns the in-TUI live inline view inside the chat window's tool
+ * block (plus optional /substeps watch overlay) and non-TUI RPC progress.
  */
 
 import { defineTool } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { coerceWatchValue } from "../config.ts";
-import type { StepResult } from "../engine.ts";
+import type { RunHandle, StepResult } from "../engine.ts";
 import { formatDuration } from "../format.ts";
 import { createProgressEmitter } from "../progress.ts";
 import {
+	ACTIVITY_TRACE_LIMIT,
 	activityMark,
 	activityPreview,
 	errorResult,
@@ -19,9 +21,10 @@ import {
 	renderStepResult,
 } from "../ui/render.ts";
 import { openViewer } from "../ui/viewer.ts";
-import { startLiveWidget } from "../ui/widget.ts";
-import { openWatcherWindow } from "../ui/watch-window.ts";
 import type { SubstepsToolContext } from "./context.ts";
+
+/** Tick interval (TUI only) so elapsed time updates smoothly during quiet waits. */
+const INLINE_TICK_MS = 1000;
 
 export function createSubstepsStepTool(deps: SubstepsToolContext) {
 	const { plan, engine } = deps;
@@ -37,8 +40,8 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			context: Type.Optional(Type.String({ description: "Extra context for the subagent (decisions, review notes, file hints)" })),
 			watch: Type.Optional(
 				Type.Union(
-					[Type.Literal("auto"), Type.Literal("overlay"), Type.Literal("window"), Type.Boolean(), Type.String()],
-					{ description: "Visibility during the step: 'auto' (live trace below the editor in TUI, none in RPC), 'overlay' (in-TUI live overlay), 'window' (new terminal window via wt), false (none). Default 'auto'. String forms like 'false'/'true' are coerced." },
+					[Type.Literal("auto"), Type.Literal("overlay"), Type.Boolean(), Type.String()],
+					{ description: "In-TUI visibility during the step: 'auto' (live trace inline in the chat window, none in RPC), 'overlay' (in-TUI live overlay), false (compact status only). Default 'auto'. Never opens an external terminal window. String forms like 'false'/'true' are coerced." },
 				),
 			),
 		}),
@@ -48,46 +51,44 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			}
 
 			const w = coerceWatchValue(params.watch ?? "auto");
-			// One live surface per step, never two: in TUI 'auto' renders the
-			// trace below the editor (the widget); the overlay is reserved for
-			// explicit requests (/substeps watch, alt+w, watch:'overlay').
+			// Render live progress directly inside the chat window's tool block
+			// (nothing below the input line, and never open a second terminal
+			// window). 'overlay' opens the full-screen scrollable overlay;
+			// false keeps the running tool block to a single summary line.
 			const mode =
 				w === false ? "none" :
-				w === "window" ? "window" :
-				w === "overlay" ? "overlay" :
-				ctx.mode === "tui" ? "widget" : "none";
+				w === "overlay" && ctx.mode === "tui" ? "overlay" :
+				ctx.mode === "tui" ? "inline" : "none";
 
-			// Live visibility while the step runs.
-			if (mode === "widget") startLiveWidget(engine, ctx);
-			let eventSink: ((line: string) => void) | undefined;
-			if (mode === "window") {
-				eventSink = openWatcherWindow(ctx);
-			} else if (mode === "overlay") {
-				ctx.ui.notify("Substep running — live watch overlay open (↑/↓ scroll, Esc/q close)", "info");
+			if (mode === "overlay") {
 				openViewer(engine, plan, ctx);
-			} else if (mode === "none") {
+			} else if (mode === "none" && ctx.mode !== "tui") {
 				ctx.ui.notify("Substep running (no live watch)", "info");
 			}
 
-			// Live progress channel: child events already reach this process
-			// push-based; forward them as one notify line per meaningful moment.
-			// TUI: notification. RPC: lands as extension_ui_request (method=notify)
-			// on the manager's stdout stream → driver/manager chat sees live progress.
-			const emitter = createProgressEmitter({
-				getStepId: () => engine.active?.stepId ?? engine.last?.stepId ?? "s?",
-				emit: (line) => {
-					try {
-						ctx.ui.notify(line, "info");
-					} catch {
-						/* progress must never break the run */
-					}
-				},
-			});
-			const unsubProgress = engine.onEvent((_handle, event) => emitter.onEvent(event));
+			// Live progress channel for non-TUI modes (RPC / print): pi turns each
+			// notify into an `extension_ui_request` (method=notify) on stdout so
+			// drivers/chat managers see live progress without polling. In TUI mode
+			// ctx.ui.notify appends a permanent line into the chat log that lingers
+			// after the step finishes, so skip it there.
+			const emitter =
+				ctx.mode !== "tui"
+					? createProgressEmitter({
+							getStepId: () => engine.active?.stepId ?? engine.last?.stepId ?? "s?",
+							emit: (line) => {
+								try {
+									ctx.ui.notify(line, "info");
+								} catch {
+									/* progress must never break the run */
+								}
+							},
+						})
+					: undefined;
+			const unsubProgress = emitter ? engine.onEvent((_handle, event) => emitter.onEvent(event)) : undefined;
 
-			// Live stream under the prompt: mirror engine updates into the tool
-			// call's own inline rendering (same mechanism as pi's subagent example).
-			const unsubLive = engine.onUpdate((handle) => {
+			// Live stream inside the chat window's tool block (and RPC
+			// tool_execution_update).
+			const pushLiveUpdate = (handle: RunHandle): void => {
 				onUpdate?.({
 					content: [{ type: "text", text: liveStatusLine(handle) }],
 					details: {
@@ -95,10 +96,22 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 						stepTitle: handle.stepTitle,
 						status: handle.status,
 						durationMs: (handle.endedAt ?? Date.now()) - handle.startedAt,
+						activityCount: handle.activities.length,
+						inlineLive: mode === "inline",
+						...(handle.childPid != null ? { pid: handle.childPid } : {}),
 						activities: handle.activities.slice(-LIVE_ACTIVITY_LIMIT * 2).map(({ kind, label }) => ({ kind, label })),
 					},
 				});
-			});
+			};
+			const unsubLive = engine.onUpdate(pushLiveUpdate);
+			// In TUI, tick elapsed duration once per second during quiet waits.
+			const tick =
+				ctx.mode === "tui" && onUpdate
+					? setInterval(() => {
+							if (engine.active) pushLiveUpdate(engine.active);
+						}, INLINE_TICK_MS)
+					: undefined;
+			(tick as { unref?: () => void } | undefined)?.unref?.();
 
 			let result: StepResult;
 			try {
@@ -107,22 +120,24 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					context: params.context,
 					signal,
 					cwd: ctx.cwd,
-					eventSink,
 				});
 			} finally {
+				if (tick) clearInterval(tick);
 				unsubLive();
-				unsubProgress();
-				emitter.flush();
+				unsubProgress?.();
+				emitter?.flush();
 			}
 
 			return {
 				content: [{ type: "text", text: renderStepResult(result) }],
 				details: {
 					stepId: result.stepId,
+					stepTitle: result.stepTitle,
 					status: result.status,
 					durationMs: result.durationMs,
 					activityCount: result.activities.length,
 					...(result.childPid != null ? { pid: result.childPid } : {}),
+					activities: result.activities.slice(-ACTIVITY_TRACE_LIMIT).map(({ kind, label }) => ({ kind, label })),
 				},
 			};
 		},
@@ -132,6 +147,9 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				stepTitle?: string;
 				status?: string;
 				durationMs?: number;
+				pid?: number;
+				activityCount?: number;
+				inlineLive?: boolean;
 				activities?: Array<{ kind: string; label: string }>;
 			} | undefined;
 			if (!details?.stepId) return undefined as never;
@@ -142,22 +160,42 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			const icon = running ? "⏳" : status === "done" ? "✓" : status === "error" ? "✗" : "⊘";
 			const color = running ? "warning" : status === "error" ? "error" : "success";
 
-			const activities = details.activities ?? [];
-			const shown = expanded ? activities : activities.slice(-LIVE_ACTIVITY_LIMIT);
-			const header =
-				`${icon} substep ${details.stepId}` +
-				(details.stepTitle ? ` · ${details.stepTitle}` : "") +
-				` · ${status} · ${formatDuration(details.durationMs ?? 0)}` +
-				(!expanded && activities.length > shown.length ? ` · ${theme.fg("muted", `last ${shown.length} of ${activities.length} items`)} ` : "") +
-				(expanded ? "" : theme.fg("muted", "(Ctrl+O to expand)"));
+			const activities = (details.activities ?? []).filter((a) => a.label.replace(/\s+/g, " ").trim().length > 0);
+			const totalActivities = details.activityCount ?? activities.length;
+			// Show the live activity stream inline in the chat window while
+			// running (unless watch:false / overlay), and collapse to a clean
+			// 1-line summary when finished. Ctrl+O always expands the trace.
+			const showActivities = expanded || (running && details.inlineLive !== false);
+			const shown = !showActivities ? [] : expanded ? activities : activities.slice(-LIVE_ACTIVITY_LIMIT);
 
-			const lines: string[] = [theme.fg(color, header)];
-			for (const activity of shown) {
-				lines.push(theme.fg("dim", `${activityMark(activity.kind)} ${activityPreview(activity.kind, activity.label)}`));
+			const headerParts = [
+				`${icon} substep ${details.stepId}`,
+				...(details.stepTitle ? [details.stepTitle] : []),
+				status,
+				formatDuration(details.durationMs ?? 0),
+				...(!showActivities && totalActivities > 0 ? [`${totalActivities} ${totalActivities === 1 ? "item" : "items"}`] : []),
+				...(details.pid != null ? [`pid ${details.pid}`] : []),
+			];
+			let header = theme.fg(color, headerParts.join(" · "));
+			if (showActivities && !expanded && totalActivities > shown.length) {
+				header += ` · ${theme.fg("muted", `last ${shown.length} of ${totalActivities} items`)}`;
 			}
+			if (!expanded && totalActivities > 0) {
+				header += ` ${theme.fg("muted", "(Ctrl+O to expand)")}`;
+			}
+
 			return {
 				render(width: number): string[] {
-					return lines.map((line) => line.slice(0, Math.max(0, width)));
+					const maxWidth = Math.max(0, width);
+					const previewCap = Math.max(20, maxWidth - 2);
+					const lines: string[] = [truncateToWidth(header, maxWidth, "…")];
+					for (const activity of shown) {
+						const text = activityPreview(activity.kind, activity.label, previewCap);
+						if (!text) continue;
+						const line = theme.fg("dim", `${activityMark(activity.kind)} ${text}`);
+						lines.push(truncateToWidth(line, maxWidth, "…"));
+					}
+					return lines;
 				},
 				invalidate(): void {},
 			} as never;

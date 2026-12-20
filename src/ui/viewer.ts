@@ -29,16 +29,20 @@ export interface ViewerEngine {
 export function openViewer(engine: ViewerEngine, plan: Pick<PlanStore, "getPlan">, ctx: Pick<ExtensionContext, "ui">): void {
 	void ctx.ui
 		.custom<void>((tui, theme, keybindings, done) => {
+			let unsubscribe = () => {};
 			const component = createSubstepViewerComponent({
 				getRun: () => engine.active ?? engine.last,
 				getGoal: () => plan.getPlan()?.goal ?? "",
 				theme: theme as never,
 				keybindings: keybindings as never,
 				requestRender: () => tui.requestRender(),
-				done: () => done(),
+				done: () => {
+					unsubscribe();
+					done();
+				},
 			});
 
-			const unsubscribe = engine.onUpdate((handle) => {
+			unsubscribe = engine.onUpdate((handle) => {
 				component.invalidate();
 				tui.requestRender();
 				if (handle.status !== "running" && !engine.active) {
@@ -56,6 +60,9 @@ export function openViewer(engine: ViewerEngine, plan: Pick<PlanStore, "getPlan"
 				},
 				invalidate(): void {
 					component.invalidate();
+				},
+				dispose(): void {
+					unsubscribe();
 				},
 			};
 		})

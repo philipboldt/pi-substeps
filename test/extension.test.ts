@@ -20,11 +20,11 @@ function tempDir(prefix: string): string {
 }
 
 describe("substeps extension wiring", () => {
-	it("registers the three tools, the command, and the shortcut", () => {
+	it("registers the tools, the command, and the shortcut", () => {
 		const { pi, tools, commands, shortcuts } = mockPi();
 		substepsExtension(pi);
 
-		expect([...tools.keys()].sort()).toEqual(["substeps_plan", "substeps_status", "substeps_step"]);
+		expect([...tools.keys()].sort()).toEqual(["substeps_plan", "substeps_result", "substeps_status", "substeps_step"]);
 		expect(commands.has("substeps")).toBe(true);
 		expect(shortcuts.some((s) => s.shortcut === "alt+w")).toBe(true);
 	});

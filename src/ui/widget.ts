@@ -20,9 +20,15 @@ export interface LiveWidgetEngine {
 	onEvent(listener: (handle: RunHandle, event: ChildEvent) => void): () => void;
 }
 
-/** Live activity widget under the prompt while a step runs. */
-export function startLiveWidget(engine: LiveWidgetEngine, ctx: Pick<ExtensionContext, "ui" | "mode">): void {
-	if (ctx.mode !== "tui") return;
+/** Tick interval so the elapsed duration advances even during quiet waits. */
+const WIDGET_TICK_MS = 1000;
+
+/**
+ * Live activity widget under the prompt while a step runs. Returns a cleanup
+ * function that unregisters the widget (disposing its listeners and timer).
+ */
+export function startLiveWidget(engine: LiveWidgetEngine, ctx: Pick<ExtensionContext, "ui" | "mode">): () => void {
+	if (ctx.mode !== "tui") return () => {};
 	ctx.ui.setWidget(
 		"substeps",
 		(tui: { requestRender(): void }, theme: { fg(color: string, text: string): string }) => {
@@ -35,12 +41,17 @@ export function startLiveWidget(engine: LiveWidgetEngine, ctx: Pick<ExtensionCon
 			// settle moment (active → undefined) so the widget clears promptly.
 			const unsubscribeEvents = engine.onEvent(() => tui.requestRender());
 			const unsubscribeUpdates = engine.onUpdate(() => tui.requestRender());
+			const tick = setInterval(() => {
+				if (engine.active) tui.requestRender();
+			}, WIDGET_TICK_MS);
+			(tick as { unref?: () => void }).unref?.();
 			return {
 				render(width: number): string[] {
 					return renderLines(width);
 				},
 				invalidate(): void {},
 				dispose(): void {
+					clearInterval(tick);
 					unsubscribeEvents();
 					unsubscribeUpdates();
 				},
@@ -48,4 +59,11 @@ export function startLiveWidget(engine: LiveWidgetEngine, ctx: Pick<ExtensionCon
 		},
 		{ placement: "belowEditor" },
 	);
+	return () => {
+		try {
+			ctx.ui.setWidget("substeps", undefined);
+		} catch {
+			/* widget teardown must never break the run */
+		}
+	};
 }

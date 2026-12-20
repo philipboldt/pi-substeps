@@ -8,6 +8,7 @@
  * Known variables:
  *   PI_SUBSTEPS_CHILD                     inprocess | rpc (default rpc)
  *   PI_SUBSTEPS_RUNS_DIR                  pid-record dir (default tmpdir/pi-substeps/runs)
+ *   PI_SUBSTEPS_RESULTS_DIR               step-result artifact dir (default <runs-dir root>/results)
  *   PI_SUBSTEPS_SETTLE_GRACE_MS           settle sweep grace (default 2000)
  *   PI_SUBSTEPS_PROGRESS_THROTTLE_MS      progress line throttle (default 1500)
  *   PI_SUBSTEPS_PROGRESS_MAX_LINES        progress line cap per run (default 120)
@@ -16,7 +17,7 @@
  */
 
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /** Which child backend runs a step: managed RPC process (default) or in-process SDK. */
 export type ChildBackend = "rpc" | "inprocess";
@@ -38,6 +39,21 @@ export function defaultRunsDir(): string {
 export function runsDir(env: Record<string, string | undefined> = process.env): string {
 	const override = env.PI_SUBSTEPS_RUNS_DIR?.trim();
 	return override ? override : defaultRunsDir();
+}
+
+/** Default results directory: tmpdir/pi-substeps/results. */
+export function defaultResultsDir(): string {
+	return join(tmpdir(), "pi-substeps", "results");
+}
+
+/**
+ * Directory for durable step-result artifacts. PI_SUBSTEPS_RESULTS_DIR
+ * overrides; otherwise a sibling of the runs dir (<runs-dir root>/results),
+ * mirroring the runs/ layout: results/<sessionId>/<stepId>-<attempt>.md.
+ */
+export function resultsDir(env: Record<string, string | undefined> = process.env): string {
+	const override = env.PI_SUBSTEPS_RESULTS_DIR?.trim();
+	return override ? override : join(dirname(runsDir(env)), "results");
 }
 
 /** Parse a positive-integer env override; unset/blank/invalid falls back to `fallback`. */

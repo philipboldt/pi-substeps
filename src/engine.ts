@@ -12,6 +12,7 @@
 import type { ChildEvent, ChildFactory } from "./child/types.ts";
 import { sdkChildFactory } from "./child/sdk.ts";
 import { buildPlanOverview, buildStepPrompt } from "./prompt.ts";
+import { writeResultArtifact } from "./results.ts";
 import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
 import { PlanStore, type PlanStep, type StepStatus } from "./plan.ts";
 
@@ -52,6 +53,8 @@ export interface StepResult {
 	error?: string;
 	/** OS pid of the managed child process, when the child factory exposed one. */
 	childPid?: number;
+	/** Path of the durable step-result artifact (when resultsDir is configured). */
+	artifactPath?: string;
 }
 
 export interface RunStepOptions {
@@ -77,6 +80,13 @@ export interface StepEngineDeps {
 	cwd?: string;
 	/** Called after plan mutations so the extension can persist entries. */
 	onPlanChanged?: (plan: PlanStore) => void;
+	/**
+	 * Results artifact root: when set, every settled step is persisted as
+	 * <resultsDir>/<sessionId>/<stepId>-<attempt>.md. Best-effort.
+	 */
+	resultsDir?: string;
+	/** Session id for the results/<sessionId> dir; default "current". */
+	getSessionId?: () => string | undefined;
 }
 
 export class StepEngine {
@@ -255,6 +265,7 @@ export class StepEngine {
 	#finish(handle: RunHandle): StepResult {
 		handle.endedAt = Date.now();
 		this.#emit();
+		const artifactPath = this.#writeArtifact(handle);
 		return {
 			stepId: handle.stepId,
 			stepTitle: handle.stepTitle,
@@ -264,7 +275,30 @@ export class StepEngine {
 			durationMs: handle.endedAt - handle.startedAt,
 			...(handle.error ? { error: handle.error } : {}),
 			...(handle.childPid != null ? { childPid: handle.childPid } : {}),
+			...(artifactPath ? { artifactPath } : {}),
 		};
+	}
+
+	/** Persist the settled step as a durable result artifact (best-effort). */
+	#writeArtifact(handle: RunHandle): string | undefined {
+		const resultsDir = this.#deps.resultsDir;
+		if (!resultsDir) return undefined;
+		const attempt = this.#deps.plan.step(handle.stepId)?.attempts ?? 1;
+		return writeResultArtifact({
+			resultsDir,
+			sessionId: this.#deps.getSessionId?.() ?? "current",
+			stepId: handle.stepId,
+			stepTitle: handle.stepTitle,
+			task: handle.task,
+			attempt,
+			status: handle.status,
+			startedAt: handle.startedAt,
+			endedAt: handle.endedAt,
+			childPid: handle.childPid,
+			text: handle.finalText ?? "",
+			error: handle.error,
+			activities: handle.activities,
+		});
 	}
 
 	#addActivity(handle: RunHandle, kind: StepActivity["kind"], label: string): void {

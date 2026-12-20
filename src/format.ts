@@ -3,6 +3,11 @@
  * text truncation for results and the viewer.
  */
 
+import { truncateToWidth } from "@earendil-works/pi-tui";
+
+/** Common semantic argument keys checked before falling back to arbitrary string values. */
+const GENERIC_ARG_KEYS = ["query", "pattern", "command", "url", "path", "file_path", "prompt", "message", "task", "text"];
+
 export function formatToolCall(name: string, args: unknown): string {
 	const a = (args ?? {}) as Record<string, unknown>;
 	const str = (key: string): string => (typeof a[key] === "string" ? (a[key] as string) : "");
@@ -36,7 +41,11 @@ export function formatToolCall(name: string, args: unknown): string {
 		case "ls":
 			return str("path") ? `ls ${str("path")}` : "ls";
 		default: {
-			// Generic: first string-ish argument, truncated.
+			// Generic: prefer meaningful keys (query/url/path/...) over metadata like language.
+			for (const key of GENERIC_ARG_KEYS) {
+				const value = str(key);
+				if (value.trim().length > 0) return `${name} ${firstLine(value)}`;
+			}
 			for (const value of Object.values(a)) {
 				if (typeof value === "string" && value.trim().length > 0) return `${name} ${firstLine(value)}`;
 			}
@@ -145,12 +154,31 @@ export interface WidgetRun {
 	childPid?: number;
 }
 
+/** Compact 1-cell-wide marker per activity kind for the widget. */
+function widgetActivityMark(kind: string): string {
+	switch (kind) {
+		case "tool_start":
+			return "›";
+		case "tool_end":
+			return "↳";
+		case "text":
+			return "❯";
+		case "thinking":
+			return "┊";
+		case "toolargs":
+			return "…";
+		default:
+			return "·";
+	}
+}
+
 /** Render the live substeps widget: header line + last few activities. */
 export function renderSubstepWidgetLines(
 	run: WidgetRun,
 	theme: { fg(color: string, text: string): string },
 	width: number,
 ): string[] {
+	const maxWidth = Math.max(0, width);
 	const elapsed = formatDuration((run.endedAt ?? Date.now()) - run.startedAt);
 	const icon = run.status === "running" ? "▶" : run.status === "done" ? "✓" : run.status === "error" ? "✗" : "⊘";
 	const color = run.status === "running" ? "warning" : run.status === "error" ? "error" : "success";
@@ -158,10 +186,22 @@ export function renderSubstepWidgetLines(
 		`${theme.fg(color, icon)} ${theme.fg("accent", `substep ${run.stepId}`)} · ${run.stepTitle} · ${elapsed}` +
 			(run.childPid != null ? ` · pid ${run.childPid}` : ""),
 	];
-	for (const act of run.activities.slice(-4)) {
-		const raw = act.kind === "text" && act.label.length > 120 ? "…" + act.label.slice(-120) : act.label;
-		const mark = act.kind === "tool_start" ? "⚙" : act.kind === "tool_end" ? "✓" : act.kind === "text" ? "❯" : "·";
+	// Prefix is "  X " (4 visible cells). Size streaming tail previews to fit
+	// the actual viewport width so the live tail is never chopped off at right.
+	const avail = Math.max(10, maxWidth - 4);
+	const nonEmpty = run.activities
+		.map((act) => ({ kind: act.kind, flat: act.label.replace(/\s+/g, " ").trim() }))
+		.filter((act) => act.flat.length > 0);
+	for (const act of nonEmpty.slice(-4)) {
+		const isStream = act.kind === "text" || act.kind === "thinking";
+		const raw =
+			isStream && act.flat.length > avail
+				? `…${act.flat.slice(-(avail - 1))}`
+				: act.flat.length > avail
+					? `${act.flat.slice(0, avail - 1)}…`
+					: act.flat;
+		const mark = widgetActivityMark(act.kind);
 		lines.push(`  ${theme.fg("dim", mark)} ${theme.fg("dim", raw)}`);
 	}
-	return lines.map((l) => l.slice(0, Math.max(0, width)));
+	return lines.map((l) => truncateToWidth(l, maxWidth, "…"));
 }

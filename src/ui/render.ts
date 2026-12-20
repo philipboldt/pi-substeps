@@ -22,10 +22,10 @@ export function liveStatusLine(handle: RunHandle): string {
 	return `${icon} step ${handle.stepId} ${handle.stepTitle} · ${handle.status} · ${formatDuration((handle.endedAt ?? Date.now()) - handle.startedAt)}`;
 }
 
-/** Compact marker per activity kind (mirrors the watch window's glyphs). */
+/** Compact 1-cell-wide marker per activity kind (mirrors the watch viewer). */
 export function activityMark(kind: string): string {
 	switch (kind) {
-		case "tool_start": return "⚙";
+		case "tool_start": return "›";
 		case "tool_end": return "↳";
 		case "text": return "❯";
 		case "thinking": return "┊";
@@ -35,11 +35,12 @@ export function activityMark(kind: string): string {
 }
 
 /** Single-line preview of an activity label: head for short, tail for streams. */
-export function activityPreview(kind: string, label: string): string {
+export function activityPreview(kind: string, label: string, maxChars = 160): string {
 	const flat = label.replace(/\s+/g, " ").trim();
-	if (flat.length <= 160) return flat;
+	const cap = Math.max(4, maxChars);
+	if (flat.length <= cap) return flat;
 	// Streaming text/thinking grows forward: the tail is the live part.
-	return kind === "text" || kind === "thinking" ? `…${flat.slice(-157)}` : `${flat.slice(0, 157)}…`;
+	return kind === "text" || kind === "thinking" ? `…${flat.slice(-(cap - 1))}` : `${flat.slice(0, cap - 1)}…`;
 }
 
 /** Full status report: goal, per-step markers, and the active/last run line. */
@@ -61,7 +62,7 @@ export function renderStatus(planObject: Plan | undefined, run: RunHandle | unde
 	return lines.join("\n");
 }
 
-/** Finished-step tool result text: header, report/error body, activity trace. */
+/** Finished-step tool result text: header, report/error body, artifact path, activity trace. */
 export function renderStepResult(result: StepResult): string {
 	const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}`;
 	let body: string;
@@ -71,7 +72,12 @@ export function renderStepResult(result: StepResult): string {
 		const text = result.text.trim() || "(no final report from subagent)";
 		body = `${head}\n\nSubagent report:\n${truncateText(text, 8000, 120)}`;
 	}
-	return `${body}\n\n${renderActivityTrace(result)}`;
+	// The preview above is capped at 8k chars; the full report + activity log
+	// always live in the durable artifact (when the write succeeded).
+	const artifactNote = result.artifactPath
+		? `\n\nFull report saved to: ${result.artifactPath}\nRead it back (paginated) with substeps_result { step: "${result.stepId}" }.`
+		: "";
+	return `${body}${artifactNote}\n\n${renderActivityTrace(result)}`;
 }
 
 /**
