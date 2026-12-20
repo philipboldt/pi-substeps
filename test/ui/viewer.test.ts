@@ -7,6 +7,7 @@
  * overlay stayed open over the editor, swallowing every keystroke.
  */
 
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { openViewer } from "../../src/ui/viewer.ts";
 
@@ -19,6 +20,8 @@ function harness() {
 	const listeners = new Set<(handle: Emitted) => void>();
 	let doneCalls = 0;
 	let renderCalls = 0;
+	let customOptions: { overlay?: boolean; overlayOptions?: Record<string, unknown> } | undefined;
+	let renderedComponent: { render(w: number): string[]; handleInput(d: string): void; dispose?(): void } | undefined;
 
 	const engine = {
 		active: undefined as { status: string } | undefined,
@@ -31,11 +34,19 @@ function harness() {
 	const plan = { getPlan: () => ({ goal: "G" }) } as never;
 	const ctx = {
 		ui: {
-			custom: (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: () => void) => unknown) => {
+			custom: (
+				factory: (tui: unknown, theme: unknown, keybindings: unknown, done: () => void) => {
+					render(w: number): string[];
+					handleInput(d: string): void;
+					dispose?(): void;
+				},
+				options?: { overlay?: boolean; overlayOptions?: Record<string, unknown> },
+			) => {
+				customOptions = options;
 				const tui = { requestRender: () => (renderCalls += 1) };
 				const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 				const keybindings = { matches: (_data: string, _action: string) => false };
-				factory(tui, theme, keybindings, () => (doneCalls += 1));
+				renderedComponent = factory(tui, theme, keybindings, () => (doneCalls += 1));
 				return Promise.resolve(undefined);
 			},
 		},
@@ -52,6 +63,8 @@ function harness() {
 		doneCalls: () => doneCalls,
 		renderCalls: () => renderCalls,
 		listenerCount: () => listeners.size,
+		customOptions: () => customOptions,
+		component: () => renderedComponent,
 	};
 }
 
@@ -99,5 +112,20 @@ describe("openViewer (live overlay wrapper)", () => {
 		// /substeps watch on a finished run: no update arrives until something changes.
 		expect(h.doneCalls()).toBe(0);
 		expect(h.listenerCount()).toBe(1);
+	});
+
+	it("opens as a true floating overlay (overlay: true) with bottom margin so it never replaces the input line", () => {
+		const h = harness();
+		const opts = h.customOptions();
+		expect(opts?.overlay).toBe(true);
+		const margin = opts?.overlayOptions?.margin as { bottom?: number } | undefined;
+		expect(margin?.bottom).toBeGreaterThanOrEqual(5);
+
+		const lines = h.component()!.render(80);
+		expect(lines[0]).toMatch(/^╭─+╮$/);
+		expect(lines[lines.length - 1]).toMatch(/^╰─+╯$/);
+		for (const line of lines) {
+			expect(visibleWidth(line)).toBeLessThanOrEqual(80);
+		}
 	});
 });
