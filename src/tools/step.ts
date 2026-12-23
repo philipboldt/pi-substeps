@@ -8,24 +8,19 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { coerceWatchValue } from "../config.ts";
-import type { RunHandle, StepResult } from "../engine.ts";
+import type { StepResult } from "../engine.ts";
 import { formatDuration } from "../format.ts";
-import { createProgressEmitter } from "../progress.ts";
+import { wireLiveView } from "../live-wiring.ts";
 import { STEP_THINKING_LEVELS } from "../plan.ts";
 import {
 	ACTIVITY_TRACE_LIMIT,
 	activityMark,
 	activityPreview,
 	errorResult,
-	liveStatusLine,
 	LIVE_ACTIVITY_LIMIT,
 	renderStepResult,
 } from "../ui/render.ts";
-import { openViewer } from "../ui/viewer.ts";
 import type { SubstepsToolContext } from "./context.ts";
-
-/** Tick interval (TUI only) so elapsed time updates smoothly during quiet waits. */
-const INLINE_TICK_MS = 1000;
 
 export function createSubstepsStepTool(deps: SubstepsToolContext) {
 	const { plan, engine } = deps;
@@ -72,70 +67,16 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				return errorResult("No plan set. Use substeps_plan first.");
 			}
 
-			const w = coerceWatchValue(params.watch ?? "overlay");
-			// Render live progress directly inside the chat window's tool block
-			// (nothing below the input line, and never open a second terminal
-			// window). 'overlay' opens the full-screen scrollable overlay (the
-			// default); false keeps the running tool block to a single summary
-			// line. Legacy 'window' (once an external watch window) is treated
-			// exactly like 'auto': inline in the TUI, none in RPC.
-			const mode =
-				w === false ? "none" :
-				w === "overlay" && ctx.mode === "tui" ? "overlay" :
-				ctx.mode === "tui" ? "inline" : "none";
-
-			if (mode === "overlay") {
-				openViewer(engine, plan, ctx);
-			} else if (mode === "none" && ctx.mode !== "tui") {
-				ctx.ui.notify("Substep running (no live watch)", "info");
-			}
-
-			// Live progress channel for non-TUI modes (RPC / print): pi turns each
-			// notify into an `extension_ui_request` (method=notify) on stdout so
-			// drivers/chat managers see live progress without polling. In TUI mode
-			// ctx.ui.notify appends a permanent line into the chat log that lingers
-			// after the step finishes, so skip it there.
-			const emitter =
-				ctx.mode !== "tui"
-					? createProgressEmitter({
-							getStepId: () => engine.active?.stepId ?? engine.last?.stepId ?? "s?",
-							emit: (line) => {
-								try {
-									ctx.ui.notify(line, "info");
-								} catch {
-									/* progress must never break the run */
-								}
-							},
-						})
-					: undefined;
-			const unsubProgress = emitter ? engine.onEvent((_handle, event) => emitter.onEvent(event)) : undefined;
-
-			// Live stream inside the chat window's tool block (and RPC
-			// tool_execution_update).
-			const pushLiveUpdate = (handle: RunHandle): void => {
-				onUpdate?.({
-					content: [{ type: "text", text: liveStatusLine(handle) }],
-					details: {
-						stepId: handle.stepId,
-						stepTitle: handle.stepTitle,
-						status: handle.status,
-						durationMs: (handle.endedAt ?? Date.now()) - handle.startedAt,
-						activityCount: handle.activities.length,
-						inlineLive: mode === "inline",
-						...(handle.childPid != null ? { pid: handle.childPid } : {}),
-						activities: handle.activities.slice(-LIVE_ACTIVITY_LIMIT * 2).map(({ kind, label }) => ({ kind, label })),
-					},
-				});
-			};
-			const unsubLive = engine.onUpdate(pushLiveUpdate);
-			// In TUI, tick elapsed duration once per second during quiet waits.
-			const tick =
-				ctx.mode === "tui" && onUpdate
-					? setInterval(() => {
-							if (engine.active) pushLiveUpdate(engine.active);
-						}, INLINE_TICK_MS)
-					: undefined;
-			(tick as { unref?: () => void } | undefined)?.unref?.();
+			// Live watch: overlay (default) / inline trace / none — shared wiring
+			// with substeps_run (see live-wiring.ts).
+			const live = wireLiveView({
+				engine,
+				plan,
+				ctx,
+				watch: coerceWatchValue(params.watch ?? "overlay"),
+				onUpdate,
+				noLiveWatchText: "Substep running (no live watch)",
+			});
 
 			let result: StepResult;
 			try {
@@ -151,10 +92,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					...(params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
 				});
 			} finally {
-				if (tick) clearInterval(tick);
-				unsubLive();
-				unsubProgress?.();
-				emitter?.flush();
+				live.cleanup();
 			}
 
 			return {

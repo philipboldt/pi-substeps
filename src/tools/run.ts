@@ -11,21 +11,15 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { coerceWatchValue } from "../config.ts";
-import type { RunHandle } from "../engine.ts";
 import { formatDuration } from "../format.ts";
-import { createProgressEmitter } from "../progress.ts";
+import { wireLiveView } from "../live-wiring.ts";
 import {
 	LIVE_ACTIVITY_LIMIT,
 	errorResult,
-	liveStatusLine,
 	renderSequenceResult,
 	renderStepResult,
 } from "../ui/render.ts";
-import { openViewer } from "../ui/viewer.ts";
 import type { SubstepsToolContext } from "./context.ts";
-
-/** Tick interval (TUI only) so elapsed time updates smoothly during quiet waits. */
-const INLINE_TICK_MS = 1000;
 
 export function createSubstepsRunTool(deps: SubstepsToolContext) {
 	const { plan, engine } = deps;
@@ -63,63 +57,17 @@ export function createSubstepsRunTool(deps: SubstepsToolContext) {
 				return errorResult("No plan set. Use substeps_plan first.");
 			}
 
-			const w = coerceWatchValue(params.watch ?? "overlay");
-			// 'overlay' is the default (full-screen overlay in the TUI); false
-			// keeps a compact status line only. Legacy 'window' (once an external
-			// watch window) is treated exactly like 'auto': inline in the TUI,
-			// none in RPC/print.
-			const mode =
-				w === false ? "none" :
-				w === "overlay" && ctx.mode === "tui" ? "overlay" :
-				ctx.mode === "tui" ? "inline" : "none";
-
-			if (mode === "overlay") {
-				openViewer(engine, plan, ctx);
-			} else if (mode === "none" && ctx.mode !== "tui") {
-				ctx.ui.notify("Substeps run started (no live watch)", "info");
-			}
-
-			// Non-TUI progress channel: one notify line per meaningful child
-			// event moment (same emitter as substeps_step; it follows whatever
-			// handle the engine publishes — worker steps AND reviewer gates).
-			const emitter =
-				ctx.mode !== "tui"
-					? createProgressEmitter({
-							getStepId: () => engine.active?.stepId ?? engine.last?.stepId ?? "s?",
-							emit: (line) => {
-								try {
-									ctx.ui.notify(line, "info");
-								} catch {
-									/* progress must never break the run */
-								}
-							},
-						})
-					: undefined;
-			const unsubProgress = emitter ? engine.onEvent((_handle, event) => emitter.onEvent(event)) : undefined;
-
-			const pushLiveUpdate = (handle: RunHandle): void => {
-				onUpdate?.({
-					content: [{ type: "text", text: liveStatusLine(handle) }],
-					details: {
-						stepId: handle.stepId,
-						stepTitle: handle.stepTitle,
-						status: handle.status,
-						durationMs: (handle.endedAt ?? Date.now()) - handle.startedAt,
-						activityCount: handle.activities.length,
-						inlineLive: mode === "inline",
-						...(handle.childPid != null ? { pid: handle.childPid } : {}),
-						activities: handle.activities.slice(-LIVE_ACTIVITY_LIMIT * 2).map(({ kind, label }) => ({ kind, label })),
-					},
-				});
-			};
-			const unsubLive = engine.onUpdate(pushLiveUpdate);
-			const tick =
-				ctx.mode === "tui" && onUpdate
-					? setInterval(() => {
-							if (engine.active) pushLiveUpdate(engine.active);
-						}, INLINE_TICK_MS)
-					: undefined;
-			(tick as { unref?: () => void } | undefined)?.unref?.();
+			// Live watch: overlay (default) / inline trace / none — shared wiring
+			// with substeps_step (see live-wiring.ts). The emitter follows whatever
+			// handle the engine publishes — worker steps AND reviewer gates.
+			const live = wireLiveView({
+				engine,
+				plan,
+				ctx,
+				watch: coerceWatchValue(params.watch ?? "overlay"),
+				onUpdate,
+				noLiveWatchText: "Substeps run started (no live watch)",
+			});
 
 			let sequence;
 			try {
@@ -131,10 +79,7 @@ export function createSubstepsRunTool(deps: SubstepsToolContext) {
 					...(signal ? { signal } : {}),
 				});
 			} finally {
-				if (tick) clearInterval(tick);
-				unsubLive();
-				unsubProgress?.();
-				emitter?.flush();
+				live.cleanup();
 			}
 
 			const review = sequence.review;
