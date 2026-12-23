@@ -181,7 +181,11 @@ our crash recovery, and job-style log files.
 
 ### Phase 3 — Observability & control
 
-- [ ] **3.1 Run history.** `substeps_history` (or extend `substeps_status`):
+- [x] **3.1 Run history.** *(Covered: `substeps_history { session?, limit? }` lists
+      settled runs across sessions from the 1.1 artifacts — manifest heads parsed in
+      src/results.ts (`parseResultManifest`/`listResultHistory`), newest first, with
+      step/title/status/duration/usage/path; registered like the other tools and in
+      the child tool-exclusion list.)* `substeps_history` (or extend `substeps_status`):
       last N runs across the session with stepId/status/duration/report path.
       Backed by the Phase 1.1 artifacts (list dir, read manifests).
 - [x] **3.2 Cross-platform watch.** *(Covered: inline trace (`auto`) + overlay

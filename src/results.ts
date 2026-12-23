@@ -8,7 +8,7 @@
  * reads throw plain errors the tool layer turns into error results.
  */
 
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StepActivity } from "./engine.ts";
 import { formatUsage, type UsageTotals } from "./usage.ts";
@@ -289,6 +289,161 @@ export function readResultReport(resultsDir: string, sessionId: string, stepId: 
 	const file = resolveResultFile(resultsDir, sessionId, stepId, attempt);
 	const artifact = readFileSync(file.path, "utf8");
 	return { stepId: file.stepId, attempt: file.attempt, path: file.path, report: extractReportSection(artifact) };
+}
+
+/** Manifest fields parsed from an artifact header (PLAN.md 3.1 run history). */
+export interface ResultManifest {
+	title?: string;
+	stepId?: string;
+	status?: string;
+	startedAt?: number;
+	endedAt?: number;
+	durationMs?: number;
+	/** Raw `- usage:` line text (e.g. "1.5k tok · 1.2k in / 300 out · $0.04"). */
+	usage?: string;
+}
+
+/** Bytes of an artifact read for manifest parsing (the head is all we need). */
+const MANIFEST_READ_BYTES = 8192;
+
+/**
+ * Parse the meta header of a result artifact: the title line plus the
+ * `- key: value` lines before the "## Task" section. Missing/garbage fields
+ * stay undefined; never throws on odd input.
+ */
+export function parseResultManifest(text: string): ResultManifest {
+	const head = text.split("\n## Task\n")[0] ?? text;
+	const out: ResultManifest = {};
+	for (const line of head.split("\n")) {
+		const title = line.match(/^# Substeps (?:step|review) result: (\S+)\s*—\s*(.*)$/);
+		if (title) {
+			out.stepId = title[1];
+			if (title[2].trim()) out.title = title[2].trim();
+			continue;
+		}
+		const meta = line.match(/^- ([A-Za-z]+): (.*)$/);
+		if (!meta) continue;
+		const key = meta[1];
+		const value = meta[2];
+		switch (key) {
+			case "step":
+				out.stepId = value.trim();
+				break;
+			case "status":
+				out.status = value.trim();
+				break;
+			case "startedAt":
+			case "endedAt": {
+				const ts = Date.parse(value);
+				if (Number.isFinite(ts)) {
+					if (key === "startedAt") out.startedAt = ts;
+					else out.endedAt = ts;
+				}
+				break;
+			}
+			case "durationMs": {
+				const ms = Number(value);
+				if (Number.isFinite(ms) && ms >= 0) out.durationMs = ms;
+				break;
+			}
+			case "usage":
+				if (value.trim()) out.usage = value.trim();
+				break;
+		}
+	}
+	return out;
+}
+
+/** One settled run (step or review gate) as listed by listResultHistory. */
+export interface ResultRunEntry {
+	/** Session dir segment under resultsDir. */
+	session: string;
+	stepId: string;
+	/** Attempt number; 0 for reviewer-gate artifacts. */
+	attempt: number;
+	/** True for reviewer-gate artifacts (<stepId>-review.md). */
+	review?: boolean;
+	title?: string;
+	status?: string;
+	startedAt?: number;
+	endedAt?: number;
+	durationMs?: number;
+	usage?: string;
+	path: string;
+	mtimeMs: number;
+}
+
+export interface ListResultHistoryOptions {
+	/** Only runs of this session (dir segment; sanitized like sanitizeSessionId). */
+	session?: string;
+	/** Max entries after newest-first sort; default 20. */
+	limit?: number;
+}
+
+/**
+ * List settled runs across all sessions (or one) from the stored result
+ * artifacts: scans the results dir, parses each artifact's manifest header
+ * (step/title/status/timestamps/duration/usage), falls back to filename-derived
+ * data for unreadable files. Newest first (startedAt, else mtime). PLAN.md 3.1.
+ */
+export function listResultHistory(resultsDir: string, opts: ListResultHistoryOptions = {}): ResultRunEntry[] {
+	const out: ResultRunEntry[] = [];
+	let sessions: string[];
+	try {
+		sessions = readdirSync(resultsDir);
+	} catch {
+		return out; // no results dir (yet)
+	}
+	const wanted = opts.session != null ? sanitizeSessionId(opts.session) : undefined;
+	for (const session of sessions) {
+		if (wanted != null && session !== wanted) continue;
+		const dir = join(resultsDir, session);
+		let names: string[];
+		try {
+			if (!statSync(dir).isDirectory()) continue;
+			names = readdirSync(dir);
+		} catch {
+			continue;
+		}
+		for (const name of names) {
+			const isReview = RESULT_REVIEW_FILE_RE.test(name);
+			const match = isReview ? null : name.match(/^s(\d+)-(\d+)\.md$/);
+			if (!isReview && !match) continue;
+			const filePath = join(dir, name);
+			let mtimeMs = 0;
+			let manifest: ResultManifest = {};
+			try {
+				const fd = openSync(filePath, "r");
+				try {
+					const buffer = Buffer.alloc(MANIFEST_READ_BYTES);
+					const read = readSync(fd, buffer, 0, MANIFEST_READ_BYTES, 0);
+					manifest = parseResultManifest(buffer.subarray(0, read).toString("utf8"));
+				} finally {
+					closeSync(fd);
+				}
+				mtimeMs = statSync(filePath).mtimeMs;
+			} catch {
+				continue; // vanished mid-scan
+			}
+			out.push({
+				session,
+				stepId: manifest.stepId ?? (isReview ? name.slice(0, -"-review.md".length) : `s${match![1]}`),
+				attempt: isReview ? 0 : Number(match![2]),
+				...(isReview ? { review: true } : {}),
+				...(manifest.title != null ? { title: manifest.title } : {}),
+				...(manifest.status != null ? { status: manifest.status } : {}),
+				...(manifest.startedAt != null ? { startedAt: manifest.startedAt } : {}),
+				...(manifest.endedAt != null ? { endedAt: manifest.endedAt } : {}),
+				...(manifest.durationMs != null ? { durationMs: manifest.durationMs } : {}),
+				...(manifest.usage != null ? { usage: manifest.usage } : {}),
+				path: filePath,
+				mtimeMs,
+			});
+		}
+	}
+	out.sort((a, b) => (b.startedAt ?? b.mtimeMs) - (a.startedAt ?? a.mtimeMs) || a.stepId.localeCompare(b.stepId, "en", { numeric: true }));
+	const limit = opts.limit ?? 20;
+	return limit > 0 ? out.slice(0, limit) : out;
 }
 
 /**

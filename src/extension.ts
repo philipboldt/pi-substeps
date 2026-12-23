@@ -23,6 +23,7 @@ import { StepEngine } from "./engine.ts";
 import { PlanStore, type Plan } from "./plan.ts";
 import type { HandoffMode } from "./prompt.ts";
 import { pruneResults } from "./results.ts";
+import { createSubstepsHistoryTool } from "./tools/history.ts";
 import { createSubstepsPlanTool } from "./tools/plan.ts";
 import { createSubstepsResultTool } from "./tools/result.ts";
 import { createSubstepsRunTool } from "./tools/run.ts";
@@ -117,6 +118,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 	pi.registerTool(createSubstepsRunTool({ plan, engine, persist }));
 	pi.registerTool(createSubstepsSteerTool({ plan, engine, persist }));
 	pi.registerTool(createSubstepsResultTool({ plan, engine, persist, resultsDir: resolvedResultsDir, getSessionId }));
+	pi.registerTool(createSubstepsHistoryTool({ plan, engine, persist, resultsDir: resolvedResultsDir, getSessionId }));
 
 	// --- /substeps command ---------------------------------------------------
 

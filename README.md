@@ -61,6 +61,7 @@ By default each step runs in **one managed child process** —
 | `substeps_run` | `{ from?, until?, review?, context?, watch? }` — auto-advance: the engine drives a range of steps itself (see below) |
 | `substeps_steer` | `{ step, message }` — steer the currently running step's subagent (delivered after its current turn) |
 | `substeps_result` | `{ step, attempt?, review?, offset?, limit? }` — read a stored step report back (paginated by UTF-8 byte offsets) |
+| `substeps_history` | `{ session?, limit? }` — list recent settled runs across the stored result artifacts: step, title, status, duration, usage, artifact path (newest first, default 20) |
 
 ### Step kinds, agent types, per-step config
 
@@ -200,7 +201,9 @@ Every settled step is additionally persisted as a durable result artifact
 reviewer gates land as `<stepId>-review.md`. The `substeps_step` tool result keeps its
 8k-char preview but always names the artifact path; `substeps_result { step: "s1" }`
 reads stored reports back with bounded, byte-offset-paginated pages (`nextOffset`).
-Artifacts older than 7 days are pruned at boot.
+`substeps_history` lists the settled runs across all sessions from these artifacts
+(manifest head: step/title/status/duration/usage/path — filter with `session`,
+cap with `limit`). Artifacts older than 7 days are pruned at boot.
 
 ## Recursion guard
 
@@ -280,7 +283,8 @@ src/
 │   ├── step.ts       # substeps_step
 │   ├── run.ts        # substeps_run (auto-advance)
 │   ├── steer.ts      # substeps_steer
-│   └── result.ts     # substeps_result
+│   ├── result.ts     # substeps_result
+│   └── history.ts    # substeps_history (run history from artifacts)
 └── ui/
     ├── render.ts     # tool-result renderers, status/live lines
     ├── widget.ts     # live widget under the prompt

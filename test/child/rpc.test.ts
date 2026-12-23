@@ -84,7 +84,7 @@ describe("rpcChildFactory", () => {
 		expect(args).toContain("rpc");
 		expect(args).toContain("--no-session");
 		expect(args).toContain("--exclude-tools");
-		expect(args[args.indexOf("--exclude-tools") + 1]).toBe("substeps_plan,substeps_status,substeps_step,substeps_run,substeps_result,substeps_steer");
+		expect(args[args.indexOf("--exclude-tools") + 1]).toBe("substeps_plan,substeps_status,substeps_step,substeps_run,substeps_result,substeps_steer,substeps_history");
 		expect(options.windowsHide).toBe(true);
 		expect(options.detached).toBe(true);
 		expect(options.stdio).toEqual(["pipe", "pipe", "pipe"]);
