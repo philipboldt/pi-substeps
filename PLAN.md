@@ -1,8 +1,10 @@
 # pi-substeps — Improvement Plan
 
-Date: 2026-12-19 · Status: **Phases 0–2 + 3.4 implemented** (v0.4.0); 3.2/3.3
-covered by inline trace + overlay (window watcher deferred). Remaining: 2.3,
-2.5, 3.1, 3.5, 3.6, 4.x.
+Date: 2026-12-19 · Updated: 2026-12-21 · Status: **Phases 0–3 implemented**
+(v0.5.0: 2.3 output contracts, 3.1 run history, 3.5 usage accounting,
+3.6 event bus; 3.2/3.3 covered by inline trace + overlay, window watcher and
+viewer search deferred). Remaining: 0.2 (npm publish), 2.5 (clarification
+channel), 4.x (scale options).
 
 ---
 

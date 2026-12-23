@@ -278,7 +278,7 @@ deferred option (below).
 
 ```bash
 npm install
-npm test          # vitest, 349 tests
+npm test          # vitest, 456 tests
 npm run typecheck # tsc --noEmit
 node test/e2e-managed-child.mjs   # managed-child e2e smoke
 ```
@@ -288,11 +288,21 @@ Structure:
 ```
 src/
 ├── extension.ts      # pi entry: tool/command/shortcut registration, session_start wiring
-├── engine.ts         # StepEngine: single-active guard, runStep/runSequence, retry,
-│                     # watchdog, reviewer gate, activity log, artifacts
+├── engine.ts         # StepEngine host: single-active guard, runStep, retries,
+│                     # output-contract validation, event-bus publishing, artifacts
+├── engine/
+│   ├── types.ts      # engine types: run handles, results, DI surface
+│   ├── activities.ts # activity log (events → compact entries, delta coalescing)
+│   ├── reports.ts    # report resolution, placeholders, handoff, retry feedback
+│   ├── sequence.ts   # substeps_run driving loops + reviewer gate
+│   └── watchdog.ts   # hard timeout, idle watchdog, turn budget
 ├── plan.ts           # PlanStore: plan/step state + editing ops, step kinds
 ├── prompt.ts         # step/review prompt building, handoff sections, placeholders
-├── results.ts        # durable step-result artifacts: write/read/prune, pagination
+├── output.ts         # structured output contracts: prompt embedding, validation
+├── usage.ts          # token/cost accounting from message_end usage events
+├── live-wiring.ts    # shared live-watch wiring for the step/run tools
+├── results.ts        # durable step-result artifacts: write/read/prune, pagination,
+│                     # manifest heads + run history (substeps_history)
 ├── agents.ts         # .pi/agents/<name>.md frontmatter resolution
 ├── config.ts         # typed PI_SUBSTEPS_* env parsing (single doc point)
 ├── cli-path.ts       # pi CLI resolution (src + tests share it)
@@ -307,6 +317,7 @@ src/
 │   ├── process.ts    # killTree, pid/ancestor probes
 │   └── records.ts    # pid records, orphan reconciliation, log pruning
 ├── tools/
+│   ├── context.ts    # shared dependency bag for the tool factories
 │   ├── plan.ts       # substeps_plan
 │   ├── status.ts     # substeps_status
 │   ├── step.ts       # substeps_step
@@ -335,6 +346,10 @@ logic is tested without pi or a model; the SDK import in `child/sdk.ts` is dynam
       context switch; handoff/retry/steering beat fan-out). Revisit as opt-in.
 - [ ] wt-watcher: run the live view in a second Windows Terminal window — **deferred**
       (inline trace + overlay cover the need; `watch: "window"` is a legacy value).
-- [ ] Structured output contracts (PLAN.md 2.3) and clarification channel (2.5)
-- [ ] Run history tool, viewer keys/search, event bus (Phase 3: 3.1, 3.3, 3.6)
+- [x] Structured output contracts (PLAN.md 2.3) — done: `output` contracts with
+      one automatic retry, review-kind verdict contract (see above).
+- [x] Run history tool + event bus (Phase 3: 3.1, 3.6) — done: `substeps_history`
+      and `substeps:run_*` on `pi.events` (see above).
+- [ ] Viewer page Up/Down + search (`/`), clarification channel (PLAN.md 2.5,
+      3.3 remainder)
 - [ ] Worktree isolation, nested subagents with depth cap, background steps (Phase 4)

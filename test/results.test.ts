@@ -14,6 +14,7 @@ import {
 	RESULT_ACTIVITY_LIMIT,
 	extractReportSection,
 	listResultFiles,
+	listResultHistory,
 	pruneResults,
 	readResultPage,
 	readResultReport,
@@ -255,6 +256,23 @@ describe("pruneResults", () => {
 
 	it("missing results dir prunes to nothing", () => {
 		expect(pruneResults(join(tempDir("substeps-results-"), "nope"))).toEqual([]);
+	});
+
+	it("pruned artifacts drop out of substeps_history without a trace", () => {
+		const dir = tempDir("substeps-results-");
+		const now = Date.now();
+		write({ resultsDir: dir, sessionId: "s", stepId: "s1", attempt: 1, text: "old run" });
+		write({ resultsDir: dir, sessionId: "s", stepId: "s2", attempt: 1, text: "new run" });
+		const t = new Date(now - 8 * 24 * 60 * 60 * 1000);
+		utimesSync(resultFilePath(dir, "s", "s1", 1), t, t);
+		expect(listResultHistory(dir)).toHaveLength(2);
+
+		pruneResults(dir, { now });
+
+		// The pruned artifact is gone: history lists only the survivor, no error.
+		const entries = listResultHistory(dir);
+		expect(entries).toHaveLength(1);
+		expect(entries[0].stepId).toBe("s2");
 	});
 });
 describe("extractReportSection / readResultReport", () => {
