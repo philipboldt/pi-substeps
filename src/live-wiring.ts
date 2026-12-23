@@ -14,6 +14,7 @@ import type { AgentToolUpdateCallback, ExtensionContext } from "@earendil-works/
 import type { RunHandle, StepEngine } from "./engine.ts";
 import type { PlanStore } from "./plan.ts";
 import { createProgressEmitter } from "./progress.ts";
+import { formatUsageTokens } from "./usage.ts";
 import { LIVE_ACTIVITY_LIMIT, liveStatusLine } from "./ui/render.ts";
 import { openViewer } from "./ui/viewer.ts";
 
@@ -108,6 +109,7 @@ export function wireLiveView(options: LiveWiringOptions): LiveWiring {
 				activityCount: handle.activities.length,
 				inlineLive: mode === "inline",
 				...(handle.childPid != null ? { pid: handle.childPid } : {}),
+				...(handle.usage && handle.usage.messages > 0 ? { usage: formatUsageTokens(handle.usage) } : {}),
 				activities: handle.activities.slice(-LIVE_ACTIVITY_LIMIT * 2).map(({ kind, label }) => ({ kind, label })),
 			},
 		});

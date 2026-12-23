@@ -1215,3 +1215,85 @@ describe("structured output contracts (2.3)", () => {
 		expect(children[0].prompts[0]).not.toContain("## Output contract (validated)\n\nYour final message is machine-checked against this contract; a violation triggers\none automatic retry with the validation error as feedback:\n\n- FIRST line");
 	});
 });
+
+describe("usage accounting (3.5)", () => {
+	/** A message_end event carrying assistant usage (what pi's children stream). */
+	function usageEvent(input: number, output: number, cost: number): ChildEvent {
+		return {
+			type: "message_end",
+			message: {
+				role: "assistant",
+				usage: { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { total: cost } },
+			},
+		};
+	}
+
+	it("sums message_end usage onto the step result", async () => {
+		const { engine } = makeEngine({
+			script: (emit) => {
+				emit(usageEvent(1000, 250, 0.01));
+				emit(usageEvent(2000, 500, 0.02));
+			},
+		});
+		const result = await engine.runStep(1);
+		expect(result.usage).toEqual({ input: 3000, output: 750, cacheRead: 0, cacheWrite: 0, totalTokens: 3750, cost: 0.03, messages: 2 });
+	});
+
+	it("leaves usage absent when the child emits none", async () => {
+		const { engine } = makeEngine();
+		const result = await engine.runStep(1);
+		expect(result.usage).toBeUndefined();
+		expect(engine.usageReport().plan.messages).toBe(0);
+	});
+
+	it("rolls usage across retries and steps into usageReport()", async () => {
+		// Every child emits one usage message; the failed attempt's usage counts too.
+		const { engine, children } = makeEngine({ autoRelease: false, script: (emit) => emit(usageEvent(100, 50, 0.001)) });
+		// Attempt 1: fails after emitting usage.
+		const first = engine.runStep(1);
+		await vi_waitFor(() => children.length === 1);
+		children[0].failWith = new Error("boom");
+		children[0].release();
+		expect((await first).status).toBe("error");
+
+		// Retry: succeeds with its own usage.
+		const second = engine.runStep(1, { retry: true });
+		await vi_waitFor(() => children.length === 2);
+		children[1].release();
+		const retried = await second;
+		expect(retried.usage).toEqual({ input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: 0.001, messages: 1 });
+
+		// Second step runs too.
+		const third = engine.runStep(2);
+		await vi_waitFor(() => children.length === 3);
+		children[2].release();
+		await third;
+
+		const report = engine.usageReport();
+		// s1: failed attempt + successful retry both count.
+		expect(report.steps.s1).toEqual({ input: 200, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 300, cost: 0.002, messages: 2 });
+		expect(report.steps.s2).toEqual({ input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: 0.001, messages: 1 });
+		expect(report.plan).toEqual({ input: 300, output: 150, cacheRead: 0, cacheWrite: 0, totalTokens: 450, cost: 0.003, messages: 3 });
+	});
+
+	it("resets step usage with resetStepResult", async () => {
+		const { engine } = makeEngine({ script: (emit) => emit(usageEvent(100, 50, 0.001)) });
+		await engine.runStep(1);
+		engine.resetStepResult("s1");
+		expect(engine.usageReport().steps.s1).toBeUndefined();
+		expect(engine.usageReport().plan.messages).toBe(0);
+	});
+
+	it("sequence results carry per-outcome usage and a totalUsage sum", async () => {
+		const { engine } = makeEngine({
+			script: (emit) => {
+				emit(usageEvent(100, 40, 0.001));
+				emit(usageEvent(60, 20, 0.0005));
+			},
+		});
+		const result = await engine.runSequence({ review: "none" });
+		expect(result.outcomes).toHaveLength(2);
+		expect(result.outcomes[0].usage?.messages).toBe(2);
+		expect(result.totalUsage).toEqual({ input: 320, output: 120, cacheRead: 0, cacheWrite: 0, totalTokens: 440, cost: 0.003, messages: 4 });
+	});
+});

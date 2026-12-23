@@ -12,7 +12,9 @@ import type { ChildFactory, ChildHandle } from "../child/types.ts";
 import { buildPlanOverview, buildReviewPrompt } from "../prompt.ts";
 import { kindDefaultTools, type Plan, type PlanStore, type PlanStep } from "../plan.ts";
 import { writeResultArtifact } from "../results.ts";
+import { addUsage, emptyUsage, extractUsage, sumUsage } from "../usage.ts";
 import { addActivity, recordChildEvent } from "./activities.ts";
+import type { UsageTotals } from "../usage.ts";
 import type {
 	RunHandle,
 	RunReviewMode,
@@ -117,6 +119,7 @@ export async function runSequenceRange(host: SequenceHost, plan: PlanStore, stor
 		...(result.error ? { error: result.error } : {}),
 		...(result.artifactPath ? { artifactPath: result.artifactPath } : {}),
 		...(result.outputViolations ? { outputViolations: result.outputViolations } : {}),
+		...(result.usage && result.usage.messages > 0 ? { usage: result.usage } : {}),
 		textPreview: previewText(result.text),
 	});
 
@@ -133,6 +136,7 @@ export async function runSequenceRange(host: SequenceHost, plan: PlanStore, stor
 			review,
 			outcomes: [outcome],
 			totalDurationMs: outcome.durationMs,
+			...(result.usage && result.usage.messages > 0 ? { totalUsage: result.usage } : {}),
 			single: result,
 			...(result.status !== "done" ? { stoppedAt: { stepId: result.stepId, reason: result.status === "aborted" ? "aborted" : "error" } } : {}),
 			...(nextStep ? { next: nextStep.id } : {}),
@@ -142,6 +146,7 @@ export async function runSequenceRange(host: SequenceHost, plan: PlanStore, stor
 	// --- review: "none" | "agent" — drive the whole range -----------------
 	const outcomes: SequenceStepOutcome[] = [];
 	let total = 0;
+	let totalUsage: UsageTotals | undefined;
 	let stoppedAt: SequenceResult["stoppedAt"];
 	for (const [i, step] of range.entries()) {
 		if (options.signal?.aborted) {
@@ -151,9 +156,11 @@ export async function runSequenceRange(host: SequenceHost, plan: PlanStore, stor
 		const result = await host.runStep(step.id, workerOptions(i === 0 ? options.context : undefined));
 		total += result.durationMs;
 		const outcome = toOutcome(result);
+		if (result.usage) totalUsage = addUsage(totalUsage ?? emptyUsage(), result.usage);
 		if (review === "agent" && result.status === "done") {
 			const gate = await host.runReviewer(step, result, options);
 			total += gate.durationMs;
+			if (gate.usage) totalUsage = addUsage(totalUsage ?? emptyUsage(), gate.usage);
 			outcome.review = gate;
 			outcomes.push(outcome);
 			if (gate.status !== "done") {
@@ -172,6 +179,7 @@ export async function runSequenceRange(host: SequenceHost, plan: PlanStore, stor
 		review,
 		outcomes,
 		totalDurationMs: total,
+		...(totalUsage && totalUsage.messages > 0 ? { totalUsage } : {}),
 		...(stoppedAt ? { stoppedAt } : {}),
 	};
 }
@@ -233,7 +241,12 @@ export async function runReviewerGate(ctx: ReviewerContext, step: PlanStep, work
 		});
 		ctx.setActiveChild(child);
 		if (typeof child.pid === "number") handle.childPid = child.pid;
-		unsubscribe = child.subscribe((event) => recordChildEvent(handle, event, { emit: () => ctx.emit() }));
+		unsubscribe = child.subscribe((event) => {
+			// Usage accounting (PLAN.md 3.5): the reviewer child's usage counts too.
+			const usage = extractUsage(event);
+			if (usage) handle.usage = addUsage(handle.usage ?? emptyUsage(), usage);
+			recordChildEvent(handle, event, { emit: () => ctx.emit() });
+		});
 
 		await child.prompt(prompt);
 
@@ -248,6 +261,7 @@ export async function runReviewerGate(ctx: ReviewerContext, step: PlanStep, work
 			status,
 			durationMs: handle.endedAt - startedAt,
 			textPreview: previewText(text),
+			...(handle.usage && handle.usage.messages > 0 ? { usage: handle.usage } : {}),
 			...writeReviewArtifact(ctx, step, handle),
 		};
 	} catch (error) {
@@ -261,6 +275,7 @@ export async function runReviewerGate(ctx: ReviewerContext, step: PlanStep, work
 			status: handle.status,
 			durationMs: handle.endedAt - startedAt,
 			textPreview: previewText(handle.finalText),
+			...(handle.usage && handle.usage.messages > 0 ? { usage: handle.usage } : {}),
 			...writeReviewArtifact(ctx, step, handle),
 			error: message,
 		};
@@ -292,6 +307,7 @@ function writeReviewArtifact(ctx: ReviewerContext, step: PlanStep, handle: RunHa
 		error: handle.error,
 		activities: handle.activities,
 		review: true,
+		...(handle.usage && handle.usage.messages > 0 ? { usage: handle.usage } : {}),
 	});
 	return artifactPath ? { artifactPath } : {};
 }

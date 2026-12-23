@@ -152,7 +152,7 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 				return;
 			}
 
-			ctx.ui.notify(renderStatus(plan.getPlan(), engine.active ?? engine.last), "info");
+			ctx.ui.notify(renderStatus(plan.getPlan(), engine.active ?? engine.last, engine.usageReport()), "info");
 		},
 	});
 

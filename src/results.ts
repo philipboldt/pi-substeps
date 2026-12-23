@@ -11,6 +11,7 @@
 import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StepActivity } from "./engine.ts";
+import { formatUsage, type UsageTotals } from "./usage.ts";
 
 /** Cap of activity-log lines embedded per artifact (most recent kept). */
 export const RESULT_ACTIVITY_LIMIT = 2000;
@@ -70,6 +71,8 @@ export interface ResultArtifactInput {
 	 * <stepId>-review.md instead of <stepId>-<attempt>.md (attempt ignored).
 	 */
 	review?: boolean;
+	/** Accumulated child LLM usage of this run (PLAN.md 3.5); written as a meta line when present. */
+	usage?: UsageTotals;
 }
 
 /**
@@ -93,6 +96,10 @@ export function writeResultArtifact(input: ResultArtifactInput): string | undefi
 		...(input.endedAt != null ? [`- endedAt: ${new Date(input.endedAt).toISOString()}`] : []),
 		...(durationMs != null ? [`- durationMs: ${durationMs}`] : []),
 		...(input.childPid != null ? [`- childPid: ${input.childPid}`] : []),
+		...(() => {
+			const usage = formatUsage(input.usage);
+			return usage ? [`- usage: ${usage}`] : [];
+		})(),
 		"",
 		"## Task",
 		"",

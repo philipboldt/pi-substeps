@@ -1,6 +1,7 @@
 /**
- * substeps_status tool: shows the current plan, step statuses, and the
- * active/last run. Pure render over the plan store + engine state.
+ * substeps_status tool: shows the current plan, step statuses, the active/last
+ * run, and the plan usage so far (PLAN.md 3.5: per-step tokens + plan cost).
+ * Pure render over the plan store + engine state.
  */
 
 import { defineTool } from "@earendil-works/pi-coding-agent";
@@ -15,7 +16,7 @@ export function createSubstepsStatusTool(deps: SubstepsToolContext) {
 		description: "Show the current plan, step statuses, and the active/last run.",
 		parameters: Type.Object({}),
 		async execute(_toolCallId, _params, _signal, _onUpdate, _ctx) {
-			return { content: [{ type: "text", text: renderStatus(deps.plan.getPlan(), deps.engine.active ?? deps.engine.last) }], details: {} };
+			return { content: [{ type: "text", text: renderStatus(deps.plan.getPlan(), deps.engine.active ?? deps.engine.last, deps.engine.usageReport()) }], details: {} };
 		},
 	});
 }

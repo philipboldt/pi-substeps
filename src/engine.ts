@@ -25,6 +25,7 @@ import { writeResultArtifact } from "./results.ts";
 import { describeChildEvent } from "./format.ts";
 import { kindDefaultTools, MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus, type StepThinkingLevel } from "./plan.ts";
 import { contractViolationFeedback, resolveOutputContract, validateOutput } from "./output.ts";
+import { addUsage, buildUsageReport, emptyUsage, extractUsage, type UsageReport, type UsageTotals } from "./usage.ts";
 import { addActivity, recordChildEvent } from "./engine/activities.ts";
 import { RunWatchdog } from "./engine/watchdog.ts";
 import { StepReports, collectHandoffSections, resolveStepReport, retryFeedback } from "./engine/reports.ts";
@@ -64,6 +65,8 @@ export class StepEngine {
 	#last: RunHandle | undefined;
 	/** Settled step reports by step id (in-memory fallback when no artifacts). */
 	#reports: StepReports;
+	/** Accumulated child usage per step across attempts (PLAN.md 3.5). */
+	#stepUsage = new Map<string, UsageTotals>();
 	#listeners = new Set<(handle: RunHandle) => void>();
 	#eventListeners = new Set<(handle: RunHandle, event: ChildEvent) => void>();
 
@@ -95,6 +98,15 @@ export class StepEngine {
 	onEvent(listener: (handle: RunHandle, event: ChildEvent) => void): () => void {
 		this.#eventListeners.add(listener);
 		return () => this.#eventListeners.delete(listener);
+	}
+
+	/**
+	 * Per-step + plan-wide LLM usage totals (PLAN.md 3.5): summed from the
+	 * children's `message_end` usage events, across all attempts of every
+	 * settled step of this engine's lifetime. In-memory only.
+	 */
+	usageReport(): UsageReport {
+		return buildUsageReport(this.#stepUsage);
 	}
 
 	#emit(): void {
@@ -234,6 +246,10 @@ export class StepEngine {
 					// Every child event is progress: reset the idle watchdog.
 					watchdog.armIdle();
 					if (event.type === "turn_end") watchdog.noteTurn();
+					// Usage accounting (PLAN.md 3.5): settled assistant messages
+					// carry their token/cost usage; accumulate across all attempts.
+					const usage = extractUsage(event);
+					if (usage) handle.usage = addUsage(handle.usage ?? emptyUsage(), usage);
 					this.#recordActivity(handle, event);
 					if (debugSink) {
 						try {
@@ -407,6 +423,10 @@ export class StepEngine {
 
 	#finish(handle: RunHandle): StepResult {
 		handle.endedAt = Date.now();
+		// Roll this run's usage into the per-step totals (PLAN.md 3.5).
+		if (handle.usage && handle.usage.messages > 0) {
+			this.#stepUsage.set(handle.stepId, addUsage(this.#stepUsage.get(handle.stepId) ?? emptyUsage(), handle.usage));
+		}
 		this.#emit();
 		const artifactPath = this.#writeArtifact(handle);
 		this.#reports.set(handle.stepId, handle.finalText ?? "");
@@ -423,6 +443,7 @@ export class StepEngine {
 			...(handle.attempt != null ? { attempt: handle.attempt } : {}),
 			...(handle.stopReason ? { stopReason: handle.stopReason } : {}),
 			...(handle.outputViolations ? { outputViolations: [...handle.outputViolations] } : {}),
+			...(handle.usage && handle.usage.messages > 0 ? { usage: { ...handle.usage } } : {}),
 		};
 	}
 
@@ -445,6 +466,7 @@ export class StepEngine {
 			text: handle.finalText ?? "",
 			error: handle.error,
 			activities: handle.activities,
+			...(handle.usage && handle.usage.messages > 0 ? { usage: handle.usage } : {}),
 		});
 	}
 
@@ -455,6 +477,7 @@ export class StepEngine {
 	 */
 	resetStepResult(stepId: string): void {
 		this.#reports.reset(stepId);
+		this.#stepUsage.delete(stepId);
 	}
 
 	#addActivity(handle: RunHandle, kind: StepActivity["kind"], label: string): void {

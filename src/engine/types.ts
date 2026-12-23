@@ -5,6 +5,7 @@
 
 import type { ChildEvent, ChildFactory } from "../child/types.ts";
 import type { HandoffMode } from "../prompt.ts";
+import type { UsageTotals } from "../usage.ts";
 import type { PlanStore, StepThinkingLevel } from "../plan.ts";
 
 export interface StepActivity {
@@ -41,6 +42,8 @@ export interface RunHandle {
 	stopReason?: WatchdogStopReason;
 	/** Output-contract problems of the final report (PLAN.md 2.3; marked, not retried again). */
 	outputViolations?: string[];
+	/** Accumulated child LLM usage (tokens/cost) of this run (PLAN.md 3.5). */
+	usage?: UsageTotals;
 }
 
 export interface StepResult {
@@ -65,6 +68,8 @@ export interface StepResult {
 	 * declared contract. Marked on the result; the report text is kept.
 	 */
 	outputViolations?: string[];
+	/** Accumulated child LLM usage (tokens/cost) of this step run (PLAN.md 3.5). */
+	usage?: UsageTotals;
 }
 
 export interface RunStepOptions {
@@ -144,6 +149,8 @@ export interface SequenceReviewOutcome {
 	/** Durable reviewer artifact (<results>/<session>/<stepId>-review.md), when the engine has a resultsDir. */
 	artifactPath?: string;
 	error?: string;
+	/** Accumulated reviewer-child LLM usage (PLAN.md 3.5). */
+	usage?: UsageTotals;
 }
 
 /** One settled worker step inside a sequence result. */
@@ -160,6 +167,8 @@ export interface SequenceStepOutcome {
 	textPreview: string;
 	/** Output-contract problems of the final report, when still violated (PLAN.md 2.3). */
 	outputViolations?: string[];
+	/** Accumulated worker-child LLM usage (PLAN.md 3.5). */
+	usage?: UsageTotals;
 	/** Present only in review:"agent" mode. */
 	review?: SequenceReviewOutcome;
 }
@@ -171,6 +180,8 @@ export interface SequenceResult {
 	outcomes: SequenceStepOutcome[];
 	/** Sum of the run durations of all outcomes. */
 	totalDurationMs: number;
+	/** Sum of the usage of all outcomes (workers + reviewer gates), PLAN.md 3.5. */
+	totalUsage?: UsageTotals;
 	/** Set when the sequence stopped before reaching `until`. */
 	stoppedAt?: { stepId: string; reason: "error" | "aborted" | "review" };
 	/** review:"parent" only: the full StepResult of the single step that ran. */

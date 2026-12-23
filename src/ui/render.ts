@@ -9,6 +9,7 @@
 import type { RunHandle, SequenceResult, StepResult } from "../engine.ts";
 import { formatDuration, statusIcon, truncateText } from "../format.ts";
 import { MAX_STEP_ATTEMPTS, type Plan } from "../plan.ts";
+import { formatUsage, formatUsageTokens, type UsageReport } from "../usage.ts";
 
 /** Activity lines shown in the live tool-call rendering while a step runs. */
 export const LIVE_ACTIVITY_LIMIT = 10;
@@ -19,7 +20,9 @@ export const ACTIVITY_TRACE_LIMIT = 40;
 /** One-line status for the tool's live content while a step runs. */
 export function liveStatusLine(handle: RunHandle): string {
 	const icon = handle.status === "running" ? "⏳" : handle.status === "done" ? "✓" : handle.status === "error" ? "✗" : "⊘";
-	return `${icon} step ${handle.stepId} ${handle.stepTitle} · ${handle.status} · ${formatDuration((handle.endedAt ?? Date.now()) - handle.startedAt)}`;
+	const usage = formatUsageTokens(handle.usage);
+	return `${icon} step ${handle.stepId} ${handle.stepTitle} · ${handle.status} · ${formatDuration((handle.endedAt ?? Date.now()) - handle.startedAt)}` +
+		(usage ? ` · ${usage}` : "");
 }
 
 /** Compact 1-cell-wide marker per activity kind (mirrors the watch viewer). */
@@ -44,20 +47,27 @@ export function activityPreview(kind: string, label: string, maxChars = 160): st
 }
 
 /** Full status report: goal, per-step markers, and the active/last run line. */
-export function renderStatus(planObject: Plan | undefined, run: RunHandle | undefined): string {
+export function renderStatus(planObject: Plan | undefined, run: RunHandle | undefined, usage?: UsageReport): string {
 	if (!planObject) return "No plan set. Use substeps_plan to create one.";
 	const lines: string[] = [`Goal: ${planObject.goal}`, ""];
 	planObject.steps.forEach((step, i) => {
 		const marker = step.status === "running" ? "⏳" : statusIcon(step.status);
 		const attempts = step.attempts > 1 ? `  (attempt ${step.attempts}/${MAX_STEP_ATTEMPTS})` : "";
 		const kind = step.kind && step.kind !== "work" ? ` [${step.kind}]` : "";
-		lines.push(`${marker} ${i + 1}. [${step.id}] ${step.title}${kind}${step.status === "running" ? "  (running)" : ""}${attempts}`);
+		const stepTokens = formatUsageTokens(usage?.steps[step.id]);
+		const usageNote = stepTokens ? ` · ${stepTokens}` : "";
+		lines.push(`${marker} ${i + 1}. [${step.id}] ${step.title}${kind}${step.status === "running" ? "  (running)" : ""}${attempts}${usageNote}`);
 	});
+	// Plan cost so far (PLAN.md 3.5): summed child usage of all settled steps.
+	const planUsage = formatUsage(usage?.plan);
+	if (planUsage) lines.push("", `Plan usage so far: ${planUsage}`);
 	if (run) {
 		lines.push("");
+		const runUsage = formatUsage(run.usage);
 		lines.push(
 			`Last run: ${run.stepId} ${run.stepTitle} · ${run.status} · ${formatDuration((run.endedAt ?? Date.now()) - run.startedAt)}` +
-				(run.childPid != null ? ` · pid ${run.childPid}` : ""),
+				(run.childPid != null ? ` · pid ${run.childPid}` : "") +
+				(runUsage ? ` · ${runUsage}` : ""),
 		);
 	}
 	lines.push("", "Run a step: substeps_step { step: 1 }. Watch: /substeps watch or alt+w.");
@@ -69,7 +79,8 @@ export function renderStepResult(result: StepResult): string {
 	const attemptNote = result.attempt != null && result.attempt > 1 ? ` · attempt ${result.attempt}/${MAX_STEP_ATTEMPTS}` : "";
 	const stopNote = result.stopReason ? ` · stopped by ${result.stopReason === "max_turns" ? "turn budget" : `${result.stopReason} watchdog`}` : "";
 	const contractNote = result.outputViolations?.length ? ` · output contract violated` : "";
-	const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}${attemptNote}${stopNote}${contractNote}`;
+	const usageNote = formatUsage(result.usage) ? ` · ${formatUsage(result.usage)}` : "";
+	const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}${attemptNote}${stopNote}${contractNote}${usageNote}`;
 	let body: string;
 	if (result.status === "error") {
 		body = `${head}\n\nError:\n${result.error ?? "unknown"}`;
@@ -116,13 +127,16 @@ function renderActivityTrace(result: StepResult): string {
 export function renderSequenceResult(result: SequenceResult): string {
 	const lines: string[] = [];
 	const headParts = [`Substeps run — review: ${result.review}`, `${result.outcomes.length} step${result.outcomes.length === 1 ? "" : "s"}`, formatDuration(result.totalDurationMs)];
+	const totalUsage = formatUsage(result.totalUsage);
+	if (totalUsage) headParts.push(totalUsage);
 	if (result.stoppedAt) headParts.push(`stopped at ${result.stoppedAt.stepId} (${result.stoppedAt.reason})`);
 	lines.push(headParts.join(" · "));
 	for (const outcome of result.outcomes) {
 		const icon = outcome.status === "done" ? "✓" : outcome.status === "error" ? "✗" : "⊘";
 		const attempt = outcome.attempt != null && outcome.attempt > 1 ? ` · attempt ${outcome.attempt}` : "";
 		const stop = outcome.stopReason ? ` · ${outcome.stopReason === "max_turns" ? "turn budget" : `${outcome.stopReason} watchdog`}` : "";
-		lines.push(`${icon} ${outcome.stepId} — ${outcome.stepTitle} · ${outcome.status} · ${formatDuration(outcome.durationMs)}${attempt}${stop}`);
+		const tokens = formatUsageTokens(outcome.usage);
+		lines.push(`${icon} ${outcome.stepId} — ${outcome.stepTitle} · ${outcome.status} · ${formatDuration(outcome.durationMs)}${attempt}${stop}${tokens ? ` · ${tokens}` : ""}`);
 		if (outcome.status === "error") {
 			lines.push(`  Error: ${truncateText(outcome.error ?? "unknown", 500, 60)}`);
 		} else if (outcome.textPreview !== "(no final report)") {
@@ -136,7 +150,8 @@ export function renderSequenceResult(result: SequenceResult): string {
 		}
 		if (outcome.review) {
 			const rIcon = outcome.review.status === "done" ? "✓" : outcome.review.status === "error" ? "✗" : "⊘";
-			lines.push(`  ${rIcon} review · ${outcome.review.status} · ${formatDuration(outcome.review.durationMs)}`);
+			const rTokens = formatUsageTokens(outcome.review.usage);
+			lines.push(`  ${rIcon} review · ${outcome.review.status} · ${formatDuration(outcome.review.durationMs)}${rTokens ? ` · ${rTokens}` : ""}`);
 			if (outcome.review.status === "error") lines.push(`    Error: ${truncateText(outcome.review.error ?? "unknown", 500, 60)}`);
 			else lines.push(`    ${truncateText(outcome.review.textPreview, 300, 60)}`);
 		}

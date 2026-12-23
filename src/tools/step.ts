@@ -11,6 +11,7 @@ import { coerceWatchValue } from "../config.ts";
 import type { StepResult } from "../engine.ts";
 import { formatDuration } from "../format.ts";
 import { wireLiveView } from "../live-wiring.ts";
+import { formatUsage } from "../usage.ts";
 import { STEP_THINKING_LEVELS } from "../plan.ts";
 import {
 	ACTIVITY_TRACE_LIMIT,
@@ -106,6 +107,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 					...(result.childPid != null ? { pid: result.childPid } : {}),
 					...(result.attempt != null ? { attempt: result.attempt } : {}),
 					...(result.stopReason ? { stopReason: result.stopReason } : {}),
+					...(result.usage && result.usage.messages > 0 ? { usage: formatUsage(result.usage) } : {}),
 					activities: result.activities.slice(-ACTIVITY_TRACE_LIMIT).map(({ kind, label }) => ({ kind, label })),
 				},
 			};
@@ -119,6 +121,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				pid?: number;
 				attempt?: number;
 				stopReason?: string;
+				usage?: string;
 				activityCount?: number;
 				inlineLive?: boolean;
 				activities?: Array<{ kind: string; label: string }>;
@@ -147,6 +150,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				...(details.attempt != null && details.attempt > 1 ? [`attempt ${details.attempt}`] : []),
 				...(!showActivities && totalActivities > 0 ? [`${totalActivities} ${totalActivities === 1 ? "item" : "items"}`] : []),
 				...(details.pid != null ? [`pid ${details.pid}`] : []),
+				...(details.usage ? [details.usage] : []),
 			];
 			let header = theme.fg(color, headerParts.join(" · "));
 			if (showActivities && !expanded && totalActivities > shown.length) {

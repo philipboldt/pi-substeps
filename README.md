@@ -126,6 +126,23 @@ lets the engine drive a range — always exactly one child at a time:
 - **Steering** — `substeps_steer { step, message }` delivers a course-correction to the
   running child (only while it runs; the RPC/in-process handles both support it).
 
+### Usage accounting
+
+Every settled child message carries its token/cost usage; the engine sums them
+per step (across all attempts) and rolls the total into the surfaces:
+
+- `substeps_step` results show `N.Nk tok · in / out · $cost` in the status line
+  and record a `- usage:` meta line in the step artifact.
+- `substeps_run` summaries carry per-outcome tokens and a `totalUsage` sum
+  (reviewer-gate usage included).
+- `substeps_status` (and `/substeps`) shows per-step tokens plus a
+  **"Plan usage so far"** line — the plan cost accumulated this session.
+
+Source: pi's `message_end` usage events (both child backends stream them).
+Limit: usage is in-memory (per engine lifetime), cost comes from pi's model
+catalog (providers without pricing report tokens only), and a child backend
+that never emits `message_end` simply reports no usage.
+
 ## Live progress channel
 
 The manager doesn't poll: the child's events already reach the manager
@@ -286,5 +303,5 @@ logic is tested without pi or a model; the SDK import in `child/sdk.ts` is dynam
 - [ ] wt-watcher: run the live view in a second Windows Terminal window — **deferred**
       (inline trace + overlay cover the need; `watch: "window"` is a legacy value).
 - [ ] Structured output contracts (PLAN.md 2.3) and clarification channel (2.5)
-- [ ] Usage accounting, run history tool, viewer keys/search, event bus (Phase 3)
+- [ ] Run history tool, viewer keys/search, event bus (Phase 3: 3.1, 3.3, 3.6)
 - [ ] Worktree isolation, nested subagents with depth cap, background steps (Phase 4)

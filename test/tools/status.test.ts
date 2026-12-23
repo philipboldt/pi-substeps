@@ -39,6 +39,33 @@ describe("substeps_status tool", () => {
 		expect(status.content[0].text).toContain("Last run: s1 Only");
 	});
 
+	it("shows per-step tokens and the plan usage so far (3.5)", async () => {
+		const usageMessage = {
+			type: "message_end",
+			message: {
+				role: "assistant",
+				usage: { input: 1200, output: 300, cacheRead: 0, cacheWrite: 0, totalTokens: 1500, cost: { total: 0.0412 } },
+			},
+		};
+		const { tools } = makeExtension(undefined, [usageMessage]);
+		const { ctx } = fakeTuiCtx();
+		await tools.get("substeps_plan")!.definition.execute(
+			"tc-plan",
+			{ goal: "G", steps: [{ title: "Only", task: "Do it" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		await tools.get("substeps_step")!.definition.execute("tc-step", { step: 1, watch: false }, undefined, undefined, ctx);
+
+		const status = await tools.get("substeps_status")!.definition.execute("tc-status", {}, undefined, undefined, ctx);
+		const text = status.content[0].text;
+		expect(text).toContain("[s1] Only · 1.5k tok");
+		expect(text).toContain("Plan usage so far: 1.5k tok · 1.2k in / 300 out · $0.04");
+		expect(text).toContain("· 1.5k tok · 1.2k in / 300 out · $0.04"); // Last-run line carries it too.
+	});
+
 	it("surfaces the attempt count in the plan overview", () => {
 		const plan = new PlanStore();
 		plan.setPlan("G", [{ title: "Only", task: "Do it" }]);

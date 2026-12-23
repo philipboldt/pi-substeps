@@ -200,7 +200,12 @@ our crash recovery, and job-style log files.
 - [x] **3.4 Steering.** `substeps_steer { step, message }` → `session.steer()` on
       the live child (SDK supports it; tintinweb proves the pattern). Only while
       running; queue if not yet prompted.
-- [ ] **3.5 Usage accounting.** Sum child `usage` (tokens/cost) per step and roll
+- [x] **3.5 Usage accounting.** *(Covered: `src/usage.ts` extracts token/cost
+      totals from the children's `message_end` usage events, the engine sums
+      per step (across attempts) + plan-wide (`usageReport()`); shown in step
+      results, sequence outcomes/totalUsage, artifacts (`- usage:` line), and
+      `substeps_status` "plan cost so far". In-memory only; cost from pi's
+      model catalog.)* Sum child `usage` (tokens/cost) per step and roll
       into plan status + status tool ("plan cost so far"). Engine event listener
       reads `message_end`/usage events from the child stream.
 - [ ] **3.6 Event bus (small).** Emit `substeps:run_started|updated|settled` via
