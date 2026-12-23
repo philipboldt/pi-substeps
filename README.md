@@ -132,8 +132,8 @@ The `watch` param of `substeps_step` / `substeps_run` controls in-TUI visibility
 
 | Mode | Behavior |
 |---|---|
-| `auto` (default) | Live trace renders **inline in the chat window** inside the tool block (nothing below the input line; RPC mode: notify progress lines) |
-| `overlay` | Full-screen scrollable overlay (`↑/↓` scroll, `End` follows the tail, `Esc/q` closes) |
+| `overlay` (default) | Full-screen scrollable overlay (`↑/↓` scroll, `End` follows the tail, `Esc/q` closes) |
+| `auto` | Live trace renders **inline in the chat window** inside the tool block (nothing below the input line; RPC mode: notify progress lines) |
 | `false` | Compact status header only |
 
 `"window"` (a separate Windows Terminal window) is a legacy value — accepted by the

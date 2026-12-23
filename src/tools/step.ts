@@ -63,7 +63,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			watch: Type.Optional(
 				Type.Union(
 					[Type.Literal("auto"), Type.Literal("overlay"), Type.Boolean(), Type.String()],
-					{ description: "In-TUI visibility during the step: 'auto' (live trace inline in the chat window, none in RPC), 'overlay' (in-TUI live overlay), false (compact status only). Default 'auto'. Never opens an external terminal window. String forms like 'false'/'true' are coerced." },
+					{ description: "In-TUI visibility during the step: 'overlay' (in-TUI live overlay, default), 'auto' (live trace inline in the chat window, none in RPC), false (compact status only). Never opens an external terminal window. String forms like 'false'/'true' are coerced." },
 				),
 			),
 		}),
@@ -72,7 +72,7 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 				return errorResult("No plan set. Use substeps_plan first.");
 			}
 
-			const w = coerceWatchValue(params.watch ?? "auto");
+			const w = coerceWatchValue(params.watch ?? "overlay");
 			// Render live progress directly inside the chat window's tool block
 			// (nothing below the input line, and never open a second terminal
 			// window). 'overlay' opens the full-screen scrollable overlay;

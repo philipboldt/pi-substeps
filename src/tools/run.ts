@@ -54,7 +54,7 @@ export function createSubstepsRunTool(deps: SubstepsToolContext) {
 			watch: Type.Optional(
 				Type.Union(
 					[Type.Literal("auto"), Type.Literal("overlay"), Type.Boolean(), Type.String()],
-					{ description: "In-TUI visibility: 'auto' (live trace inline in the chat window), 'overlay' (full-screen overlay), false (compact status only). Default 'auto'." },
+					{ description: "In-TUI visibility: 'overlay' (full-screen overlay, default), 'auto' (live trace inline in the chat window), false (compact status only)." },
 				),
 			),
 		}),
@@ -63,7 +63,7 @@ export function createSubstepsRunTool(deps: SubstepsToolContext) {
 				return errorResult("No plan set. Use substeps_plan first.");
 			}
 
-			const w = coerceWatchValue(params.watch ?? "auto");
+			const w = coerceWatchValue(params.watch ?? "overlay");
 			const mode =
 				w === false ? "none" :
 				w === "overlay" && ctx.mode === "tui" ? "overlay" :
