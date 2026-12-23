@@ -7,239 +7,69 @@
  *   tool result and the live viewer render.
  * - The engine is dependency-injected (plan store + child factory) so it is
  *   fully testable without pi.
+ *
+ * The supporting modules live in src/engine/:
+ * - types.ts      — public run/sequence/result types
+ * - activities.ts — child event → activity-log mapping, streaming coalescing
+ * - watchdog.ts   — timeout / idle / turn-budget stop logic
+ * - reports.ts    — step report resolution, placeholders, handoff, retry feedback
+ * - sequence.ts   — substeps_run range loop + reviewer gate
  */
 
-import type { ChildEvent, ChildFactory } from "./child/types.ts";
+import type { ChildEvent, ChildFactory, ChildHandle } from "./child/types.ts";
 import { sdkChildFactory } from "./child/sdk.ts";
 import { resolveAgent } from "./agents.ts";
 import { idleTimeoutMs as configIdleTimeoutMs, stepMaxTurns as configStepMaxTurns, stepTimeoutSec as configStepTimeoutSec } from "./config.ts";
-import {
-	HANDOFF_TOTAL_CAP,
-	buildPlanOverview,
-	buildReviewPrompt,
-	buildStepPrompt,
-	expandTaskPlaceholders,
-	type HandoffMode,
-	type HandoffSection,
-} from "./prompt.ts";
-import { readResultReport, writeResultArtifact } from "./results.ts";
-import { describeChildEvent, formatToolCall, resultPreview } from "./format.ts";
+import { buildPlanOverview, buildStepPrompt, expandTaskPlaceholders, type HandoffMode } from "./prompt.ts";
+import { writeResultArtifact } from "./results.ts";
+import { describeChildEvent } from "./format.ts";
 import { kindDefaultTools, MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus, type StepThinkingLevel } from "./plan.ts";
+import { addActivity, recordChildEvent } from "./engine/activities.ts";
+import { RunWatchdog } from "./engine/watchdog.ts";
+import { StepReports, collectHandoffSections, resolveStepReport, retryFeedback } from "./engine/reports.ts";
+import { runReviewerGate, runSequenceRange, type SequenceHost } from "./engine/sequence.ts";
+import type {
+	RunHandle,
+	RunSequenceOptions,
+	RunStepOptions,
+	SequenceReviewOutcome,
+	SequenceResult,
+	StepActivity,
+	StepResult,
+} from "./engine/types.ts";
 
-export interface StepActivity {
-	at: number;
-	kind: "text" | "thinking" | "tool_start" | "toolargs" | "tool_end" | "tool_update" | "note";
-	label: string;
-}
+export type {
+	RunHandle,
+	RunReviewMode,
+	RunSequenceOptions,
+	RunStatus,
+	RunStepOptions,
+	SequenceResult,
+	SequenceReviewOutcome,
+	SequenceStepOutcome,
+	StepActivity,
+	StepEngineDeps,
+	StepResult,
+	WatchdogStopReason,
+} from "./engine/types.ts";
 
-/** Cap for streamed tool-argument deltas (the watch window uses the same). */
-const TOOL_ARGS_MAX = 600;
-
-/** Cap for the retry failure-feedback text in the prompt. */
-const RETRY_FEEDBACK_CAP = 2000;
-
-/** Cap for the per-step report preview inside a sequence result. */
-const SEQUENCE_PREVIEW_CAP = 600;
-
-/** How a substeps_run sequence gates each step (PLAN.md 1.6). */
-export type RunReviewMode = "none" | "parent" | "agent";
-
-/** Why a watchdog stopped a run (subagents-ex RunStop reasons). */
-export type WatchdogStopReason = "timeout" | "idle" | "max_turns";
-
-export type RunStatus = "running" | "done" | "error" | "aborted";
-
-export interface RunHandle {
-	stepId: string;
-	stepTitle: string;
-	task: string;
-	status: RunStatus;
-	activities: StepActivity[];
-	finalText?: string;
-	error?: string;
-	startedAt: number;
-	endedAt?: number;
-	/** OS pid of the managed child process, when the child exposes one (rpc factory). */
-	childPid?: number;
-	/** Bumped on every change so renderers can cheaply detect updates. */
-	revision: number;
-	/** Attempt number of this run (1-based; retries bump it). */
-	attempt?: number;
-	/** Set when a watchdog/limit stopped the run (status settles as "aborted"). */
-	stopReason?: WatchdogStopReason;
-}
-
-export interface StepResult {
-	stepId: string;
-	stepTitle: string;
-	status: Exclude<RunStatus, "running">;
-	text: string;
-	activities: StepActivity[];
-	durationMs: number;
-	error?: string;
-	/** OS pid of the managed child process, when the child factory exposed one. */
-	childPid?: number;
-	/** Path of the durable step-result artifact (when resultsDir is configured). */
-	artifactPath?: string;
-	/** Attempt number of this run (1-based; retries bump it). */
-	attempt?: number;
-	/** Set when a watchdog/limit stopped the run. */
-	stopReason?: WatchdogStopReason;
-}
-
-export interface RunStepOptions {
-	/** Override the step task from the plan. */
-	task?: string;
-	/** Extra context for the child (review notes, decisions, file hints). */
-	context?: string;
-	/** External abort signal (e.g. the parent tool call's signal). */
-	signal?: AbortSignal;
-	/** Tool allowlist for the child. Highest precedence over step/agent/kind defaults. */
-	tools?: string[];
-	/** Model override for the child (name/pattern). Precedence: run param > plan step field > agent > engine default. */
-	model?: string;
-	/** Thinking-level override for the child. Same precedence as model. */
-	thinking?: StepThinkingLevel;
-	/** Working directory for the child (also the agent-resolution root). Defaults to the engine's cwd. */
-	cwd?: string;
-	/** Mirror child events as one-line strings (e.g. a watch window log). */
-	eventSink?: (line: string) => void;
-	/** Per-run handoff mode override; default: the engine's handoffMode ("deps"). */
-	handoff?: HandoffMode;
-	/** Re-run a failed step, appending the previous failure as feedback. */
-	retry?: boolean;
-	/** Hard timeout for this run in seconds (0/undefined = off). */
-	timeoutSec?: number;
-	/** Turn budget for this run (0/undefined = off). */
-	maxTurns?: number;
-	/** Idle watchdog window in ms; any child event resets it (0 = off). */
-	idleTimeoutMs?: number;
-}
-
-/**
- * Options for substeps_run (PLAN.md 1.6): the engine drives a range of steps
- * itself, always exactly one child at a time (runStep's single-active guard
- * stays the invariant; no parallelism, no DAG scheduling).
- */
-export interface RunSequenceOptions {
-	/** First step to run (id or 1-based number). Default: the first non-done step. */
-	from?: string | number;
-	/** Last step to run (inclusive). Default: the last step of the plan. */
-	until?: string | number;
-	/**
-	 * How each step is gated: "none" = run the whole range, aggregate at the
-	 * end; "parent" = run ONE step (the next in range) and return to the parent
-	 * for review; "agent" = a reviewer child gates every worker step
-	 * (worker settles → reviewer runs → next worker).
-	 */
-	review?: RunReviewMode;
-	/** Extra context for the child of the FIRST step (like substeps_step context). */
-	context?: string;
-	/** External abort signal (e.g. the parent tool call's signal); stops the sequence. */
-	signal?: AbortSignal;
-	/** Per-run handoff mode override for worker steps. */
-	handoff?: HandoffMode;
-	/** Working directory for the children (also the agent-resolution root). */
-	cwd?: string;
-	/** Reviewer-child model override (review:"agent" only). */
-	reviewModel?: string;
-	/** Reviewer-child thinking override. */
-	reviewThinking?: StepThinkingLevel;
-	/** Reviewer-child tool allowlist; default the "review" kind default. */
-	reviewTools?: string[];
-	/** Hard timeout per worker run in seconds (0/undefined = off). */
-	timeoutSec?: number;
-	/** Turn budget per worker run (0/undefined = off). */
-	maxTurns?: number;
-	/** Idle watchdog window per worker run in ms (0 = off). */
-	idleTimeoutMs?: number;
-}
-
-/** The reviewer gate's outcome for one worker step (review:"agent"). */
-export interface SequenceReviewOutcome {
-	status: "done" | "error" | "aborted";
-	durationMs: number;
-	/** Capped preview of the review report. */
-	textPreview: string;
-	/** Durable reviewer artifact (<results>/<session>/<stepId>-review.md), when the engine has a resultsDir. */
-	artifactPath?: string;
-	error?: string;
-}
-
-/** One settled worker step inside a sequence result. */
-export interface SequenceStepOutcome {
-	stepId: string;
-	stepTitle: string;
-	status: "done" | "error" | "aborted";
-	durationMs: number;
-	attempt?: number;
-	stopReason?: WatchdogStopReason;
-	error?: string;
-	artifactPath?: string;
-	/** Capped preview of the worker's final report. */
-	textPreview: string;
-	/** Present only in review:"agent" mode. */
-	review?: SequenceReviewOutcome;
-}
-
-export interface SequenceResult {
-	/** The gate mode this run used. */
-	review: RunReviewMode;
-	/** Steps run in this call, in order (empty when the range had nothing to do). */
-	outcomes: SequenceStepOutcome[];
-	/** Sum of the run durations of all outcomes. */
-	totalDurationMs: number;
-	/** Set when the sequence stopped before reaching `until`. */
-	stoppedAt?: { stepId: string; reason: "error" | "aborted" | "review" };
-	/** review:"parent" only: the full StepResult of the single step that ran. */
-	single?: StepResult;
-	/** review:"parent" only: the next non-done step in range to run, when any. */
-	next?: string;
-}
-
-export interface StepEngineDeps {
-	plan: PlanStore;
-	createChild?: ChildFactory;
-	model?: unknown;
-	thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	cwd?: string;
-	/** Called after plan mutations so the extension can persist entries. */
-	onPlanChanged?: (plan: PlanStore) => void;
-	/**
-	 * Results artifact root: when set, every settled step is persisted as
-	 * <resultsDir>/<sessionId>/<stepId>-<attempt>.md. Best-effort.
-	 */
-	resultsDir?: string;
-	/** Session id for the results/<sessionId> dir; default "current". */
-	getSessionId?: () => string | undefined;
-	/**
-	 * Which prior step reports the child prompt includes automatically:
-	 * "deps" (default: only the step's dependsOn), "all" (every settled step
-	 * before this one), or "none". Per-run override: RunStepOptions.handoff.
-	 */
-	handoffMode?: HandoffMode;
-	/** Default per-step hard timeout in seconds; default config stepTimeoutSec() (off). */
-	timeoutSec?: number;
-	/** Default per-step turn budget; default config stepMaxTurns() (off). */
-	maxTurns?: number;
-	/** Default idle watchdog window (ms); default config idleTimeoutMs() (10 min). */
-	idleTimeoutMs?: number;
-}
+import type { StepEngineDeps } from "./engine/types.ts";
 
 export class StepEngine {
 	#deps: StepEngineDeps;
 	#createChild: ChildFactory;
 	#active: RunHandle | undefined;
-	#activeChild: import("./child/types.ts").ChildHandle | undefined;
+	#activeChild: ChildHandle | undefined;
 	#last: RunHandle | undefined;
 	/** Settled step reports by step id (in-memory fallback when no artifacts). */
-	#results = new Map<string, string>();
+	#reports: StepReports;
 	#listeners = new Set<(handle: RunHandle) => void>();
 	#eventListeners = new Set<(handle: RunHandle, event: ChildEvent) => void>();
 
 	constructor(deps: StepEngineDeps) {
 		this.#deps = deps;
 		this.#createChild = deps.createChild ?? sdkChildFactory;
+		this.#reports = new StepReports(deps.resultsDir, deps.getSessionId);
 	}
 
 	get active(): RunHandle | undefined {
@@ -308,9 +138,9 @@ export class StepEngine {
 		const rawTask = options.task?.trim() || step.task;
 		// Literal placeholders ({previous}, {steps.sN}) expand before the spawn;
 		// a reference without a result yet fails the run with a clear error.
-		const task = expandTaskPlaceholders(rawTask, (ref) => this.#resolvePlaceholder(step, ref));
-		const previousResults = this.#collectHandoff(step, handoffMode);
-		const retryFeedback = retryRequested ? this.#retryFeedback(step) : undefined;
+		const task = expandTaskPlaceholders(rawTask, (placeholderRef) => resolveStepReport(plan, this.#reports, step, placeholderRef));
+		const previousResults = collectHandoffSections(plan, this.#reports, step, handoffMode);
+		const retryFeedback_ = retryRequested ? retryFeedback(step, this.#last, this.#reports) : undefined;
 
 		// Per-step configuration + agent types (PLAN.md 1.5/2.4). Precedence for
 		// model/thinking/tools: run param > plan step field > agent definition >
@@ -345,7 +175,7 @@ export class StepEngine {
 		this.#deps.onPlanChanged?.(plan);
 		this.#emit();
 
-		let child: import("./child/types.ts").ChildHandle | undefined;
+		let child: ChildHandle | undefined;
 		// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr, or explicit sink).
 		const debugSink: ((line: string) => void) | undefined =
 			options.eventSink ??
@@ -357,37 +187,19 @@ export class StepEngine {
 		// watchdog reset by EVERY child event, and an optional turn budget.
 		// Any trigger notes an activity, flips the run into aborted, and
 		// tree-kills the child via its handle (abort → killTree in rpc mode).
-		const idleMs = options.idleTimeoutMs ?? this.#deps.idleTimeoutMs ?? configIdleTimeoutMs();
-		const timeoutSec = options.timeoutSec ?? this.#deps.timeoutSec ?? configStepTimeoutSec();
-		const maxTurns = options.maxTurns ?? this.#deps.maxTurns ?? configStepMaxTurns();
-		let turns = 0;
-		let idleTimer: ReturnType<typeof setTimeout> | undefined;
-		let hardTimer: ReturnType<typeof setTimeout> | undefined;
-		const triggerStop = (reason: WatchdogStopReason, message: string): void => {
-			if (aborted || handle.status !== "running") return;
-			handle.stopReason = reason;
-			aborted = true;
-			this.#addActivity(handle, "note", message);
-			void this.#activeChild?.abort().catch(() => {});
-		};
-		const armIdle = (): void => {
-			if (!idleMs) return;
-			if (idleTimer) clearTimeout(idleTimer);
-			idleTimer = setTimeout(
-				() => triggerStop("idle", `No child events for ${Math.round(idleMs / 1000)}s — idle watchdog abort`),
-				idleMs,
-			);
-			(idleTimer as { unref?: () => void }).unref?.();
-		};
-
-		const onAbort = (): void => {
-			aborted = true;
-			void this.#activeChild?.abort().catch(() => {});
-		};
-		if (options.signal) {
-			if (options.signal.aborted) onAbort();
-			else options.signal.addEventListener("abort", onAbort, { once: true });
-		}
+		const watchdog = new RunWatchdog({
+			idleMs: options.idleTimeoutMs ?? this.#deps.idleTimeoutMs ?? configIdleTimeoutMs(),
+			timeoutSec: options.timeoutSec ?? this.#deps.timeoutSec ?? configStepTimeoutSec(),
+			maxTurns: options.maxTurns ?? this.#deps.maxTurns ?? configStepMaxTurns(),
+			signal: options.signal,
+			onStop: (reason, message) => {
+				if (aborted) return;
+				aborted = true;
+				if (reason) handle.stopReason = reason;
+				if (message) this.#addActivity(handle, "note", message);
+				void this.#activeChild?.abort().catch(() => {});
+			},
+		});
 
 		try {
 			child = await this.#createChild({
@@ -411,11 +223,8 @@ export class StepEngine {
 
 			unsubscribe = child.subscribe((event) => {
 				// Every child event is progress: reset the idle watchdog.
-				armIdle();
-				if (event.type === "turn_end" && maxTurns) {
-					turns += 1;
-					if (turns >= maxTurns) triggerStop("max_turns", `Turn budget reached (${maxTurns} turns) — aborting`);
-				}
+				watchdog.armIdle();
+				if (event.type === "turn_end") watchdog.noteTurn();
 				this.#recordActivity(handle, event);
 				if (debugSink) {
 					try {
@@ -435,21 +244,15 @@ export class StepEngine {
 				planOverview: buildPlanOverview(storePlan.steps),
 				parentContext: options.context,
 				previousResults,
-				...(retryFeedback ? { retryFeedback } : {}),
+				...(retryFeedback_ ? { retryFeedback: retryFeedback_ } : {}),
 				...(step.kind ? { stepKind: step.kind } : {}),
 				...(agentDef ? { agent: { name: agentDef.name, ...(agentDef.description ? { description: agentDef.description } : {}) } } : {}),
 			});
 
 			this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);
 			// Hard timeout: set once, counts from the first prompt.
-			if (timeoutSec) {
-				hardTimer = setTimeout(
-					() => triggerStop("timeout", `Step exceeded its ${timeoutSec}s timeout — aborting`),
-					timeoutSec * 1000,
-				);
-				(hardTimer as { unref?: () => void }).unref?.();
-			}
-			armIdle();
+			watchdog.armHardTimeout();
+			watchdog.armIdle();
 			await child.prompt(prompt);
 
 			const finalText = child.getLastAssistantText() ?? "";
@@ -478,9 +281,7 @@ export class StepEngine {
 			return this.#finish(handle);
 		} finally {
 			unsubscribe?.();
-			if (idleTimer) clearTimeout(idleTimer);
-			if (hardTimer) clearTimeout(hardTimer);
-			options.signal?.removeEventListener("abort", onAbort);
+			watchdog.dispose();
 			child?.dispose();
 			this.#activeChild = undefined;
 			this.#active = undefined;
@@ -489,11 +290,9 @@ export class StepEngine {
 	}
 
 	/**
-	 * Auto-advance loop (PLAN.md 1.6): the engine drives a range of steps
-	 * itself, always exactly one child at a time. "parent" runs one step per
-	 * call (the next in range) for parent review; "none" runs the whole range
-	 * and stops on the first error/abort; "agent" additionally runs a reviewer
-	 * child after every settled worker step (worker → reviewer → next worker).
+	 * Auto-advance loop (PLAN.md 1.6): delegates to runSequenceRange after the
+	 * plan/active guards; the loop drives this.runStep (single-active guard)
+	 * and, in review:"agent" mode, the reviewer gate below.
 	 */
 	async runSequence(options: RunSequenceOptions = {}): Promise<SequenceResult> {
 		const plan = this.#deps.plan;
@@ -504,214 +303,38 @@ export class StepEngine {
 				`Step "${this.#active.stepId}" (${this.#active.stepTitle}) is still running. Only one subagent runs at a time — wait for it, or interrupt it.`,
 			);
 		}
-		const review = options.review ?? "none";
-
-		// Range resolution: explicit from/until win; the default `from` is the
-		// first non-done step (so a resumed run skips settled steps).
-		const steps = storePlan.steps;
-		const resolveRef = (ref: string | number, which: "from" | "until"): PlanStep => {
-			const step = plan.step(ref);
-			if (!step) {
-				throw new Error(`substeps_run ${which}: unknown step "${ref}". Use substeps_status to list steps.`);
-			}
-			return step;
+		const host: SequenceHost = {
+			runStep: (ref, workerOptions) => this.runStep(ref, workerOptions),
+			runReviewer: (step, workerResult, seqOptions) => this.#runReviewer(step, workerResult, seqOptions),
 		};
-		const firstNonDone = steps.findIndex((s) => s.status !== "done");
-		const fromIndex = options.from != null ? plan.stepIndex(resolveRef(options.from, "from").id) : Math.max(0, firstNonDone);
-		const untilIndex = options.until != null ? plan.stepIndex(resolveRef(options.until, "until").id) : steps.length - 1;
-		// Default `from` with everything done → nothing to run (empty range).
-		if (options.from == null && firstNonDone === -1) {
-			return { review, outcomes: [], totalDurationMs: 0 };
-		}
-		if (untilIndex < fromIndex) {
-			throw new Error(
-				`substeps_run: empty range — from "${options.from}" (${steps[fromIndex]?.id ?? "?"}) comes after until "${options.until}" (${steps[untilIndex]?.id ?? "?"}).`,
-			);
-		}
-		const range = steps.slice(fromIndex, untilIndex + 1);
-
-		const workerOptions = (context?: string): RunStepOptions => ({
-			...(context ? { context } : {}),
-			...(options.signal ? { signal: options.signal } : {}),
-			...(options.handoff ? { handoff: options.handoff } : {}),
-			...(options.cwd ? { cwd: options.cwd } : {}),
-			...(options.timeoutSec != null ? { timeoutSec: options.timeoutSec } : {}),
-			...(options.maxTurns != null ? { maxTurns: options.maxTurns } : {}),
-			...(options.idleTimeoutMs != null ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
-		});
-		const toOutcome = (result: StepResult): SequenceStepOutcome => ({
-			stepId: result.stepId,
-			stepTitle: result.stepTitle,
-			status: result.status,
-			durationMs: result.durationMs,
-			...(result.attempt != null ? { attempt: result.attempt } : {}),
-			...(result.stopReason ? { stopReason: result.stopReason } : {}),
-			...(result.error ? { error: result.error } : {}),
-			...(result.artifactPath ? { artifactPath: result.artifactPath } : {}),
-			textPreview: this.#preview(result.text),
-		});
-
-		// --- review: "parent" — one step per call, back to the parent ---------
-		if (review === "parent") {
-			const target = options.from != null ? range[0] : range.find((s) => s.status !== "done");
-			if (!target) {
-				return { review, outcomes: [], totalDurationMs: 0 };
-			}
-			const result = await this.runStep(target.id, workerOptions(options.context));
-			const nextStep = range.find((s) => s.id !== target.id && s.status !== "done");
-			const outcome = toOutcome(result);
-			return {
-				review,
-				outcomes: [outcome],
-				totalDurationMs: outcome.durationMs,
-				single: result,
-				...(result.status !== "done" ? { stoppedAt: { stepId: result.stepId, reason: result.status === "aborted" ? "aborted" : "error" } } : {}),
-				...(nextStep ? { next: nextStep.id } : {}),
-			};
-		}
-
-		// --- review: "none" | "agent" — drive the whole range -----------------
-		const outcomes: SequenceStepOutcome[] = [];
-		let total = 0;
-		let stoppedAt: SequenceResult["stoppedAt"];
-		for (const [i, step] of range.entries()) {
-			if (options.signal?.aborted) {
-				stoppedAt = { stepId: step.id, reason: "aborted" };
-				break;
-			}
-			const result = await this.runStep(step.id, workerOptions(i === 0 ? options.context : undefined));
-			total += result.durationMs;
-			const outcome = toOutcome(result);
-			if (review === "agent" && result.status === "done") {
-				const gate = await this.#runReviewer(step, result, options);
-				total += gate.durationMs;
-				outcome.review = gate;
-				outcomes.push(outcome);
-				if (gate.status !== "done") {
-					stoppedAt = { stepId: step.id, reason: "review" };
-					break;
-				}
-				continue;
-			}
-			outcomes.push(outcome);
-			if (result.status !== "done") {
-				stoppedAt = { stepId: result.stepId, reason: result.status === "aborted" ? "aborted" : "error" };
-				break;
-			}
-		}
-		return {
-			review,
-			outcomes,
-			totalDurationMs: total,
-			...(stoppedAt ? { stoppedAt } : {}),
-		};
+		return runSequenceRange(host, plan, storePlan, options);
 	}
 
-	/** Capped single-paragraph preview for sequence outcomes. */
-	#preview(text: string | undefined): string {
-		const flat = (text ?? "").replace(/\s+/g, " ").trim();
-		if (!flat) return "(no final report)";
-		return flat.length <= SEQUENCE_PREVIEW_CAP ? flat : `${flat.slice(0, SEQUENCE_PREVIEW_CAP - 1)}…`;
-	}
-
-	/**
-	 * Reviewer gate for one settled worker step (runSequence review:"agent"):
-	 * a fresh child with the review prompt (worker report + task + goal) and
-	 * the "review" kind's default toolset. Not a plan step: no plan mutation —
-	 * the report lives in the sequence outcome and, when the engine has a
-	 * resultsDir, as a durable <stepId>-review.md artifact. Live visibility
-	 * works like any run (the handle is published as active/last).
-	 */
-	async #runReviewer(step: PlanStep, workerResult: StepResult, options: RunSequenceOptions): Promise<SequenceReviewOutcome> {
-		const plan = this.#deps.plan;
-		const storePlan = plan.getPlan()!;
-		const index = plan.stepIndex(step.id);
-		const startedAt = Date.now();
-		const handle: RunHandle = {
-			stepId: step.id,
-			stepTitle: `${step.title} (review)`,
-			task: `Review of step ${step.id}`,
-			status: "running",
-			activities: [],
-			startedAt,
-			revision: 0,
-		};
-		this.#active = handle;
-		this.#last = handle;
-		this.#emit();
-
-		let child: import("./child/types.ts").ChildHandle | undefined;
-		let unsubscribe: (() => void) | undefined;
-		let aborted = false;
-		const onAbort = (): void => {
-			aborted = true;
-			void this.#activeChild?.abort().catch(() => {});
-		};
-		if (options.signal) {
-			if (options.signal.aborted) onAbort();
-			else options.signal.addEventListener("abort", onAbort, { once: true });
-		}
-
-		try {
-			const prompt = buildReviewPrompt({
-				goal: storePlan.goal,
-				stepTitle: step.title,
-				stepTask: step.task,
-				stepNumber: index + 1,
-				stepCount: storePlan.steps.length,
-				planOverview: buildPlanOverview(storePlan.steps),
-				report: workerResult.text,
-			});
-			this.#addActivity(handle, "note", `Review prompt sent (${prompt.length} chars)`);
-
-			child = await this.#createChild({
-				cwd: options.cwd ?? this.#deps.cwd,
-				model: options.reviewModel ?? this.#deps.model,
-				thinkingLevel: options.reviewThinking ?? this.#deps.thinkingLevel,
-				tools: options.reviewTools ?? kindDefaultTools("review"),
-				handoff: options.handoff ?? this.#deps.handoffMode ?? "deps",
-			});
-			this.#activeChild = child;
-			if (typeof child.pid === "number") handle.childPid = child.pid;
-			unsubscribe = child.subscribe((event) => this.#recordActivity(handle, event));
-
-			await child.prompt(prompt);
-
-			const text = child.getLastAssistantText() ?? "";
-			handle.finalText = text;
-			const status: "done" | "aborted" = aborted ? "aborted" : "done";
-			handle.status = status;
-			this.#addActivity(handle, "note", status === "aborted" ? "Review aborted" : "Review finished");
-			handle.endedAt = Date.now();
-			this.#emit();
-			return {
-				status,
-				durationMs: handle.endedAt - startedAt,
-				textPreview: this.#preview(text),
-				...this.#writeReviewArtifact(step, handle),
-			};
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			handle.status = aborted ? "aborted" : "error";
-			handle.error = message;
-			this.#addActivity(handle, "note", `Review ${handle.status}: ${message}`);
-			handle.endedAt = Date.now();
-			this.#emit();
-			return {
-				status: handle.status,
-				durationMs: handle.endedAt - startedAt,
-				textPreview: this.#preview(handle.finalText),
-				...this.#writeReviewArtifact(step, handle),
-				error: message,
-			};
-		} finally {
-			unsubscribe?.();
-			options.signal?.removeEventListener("abort", onAbort);
-			child?.dispose();
-			this.#activeChild = undefined;
-			this.#active = undefined;
-			this.#emit();
-		}
+	/** Reviewer gate for one settled worker step (see engine/sequence.ts). */
+	#runReviewer(step: PlanStep, workerResult: StepResult, options: RunSequenceOptions): Promise<SequenceReviewOutcome> {
+		return runReviewerGate(
+			{
+				deps: this.#deps,
+				createChild: this.#createChild,
+				publish: (handle) => {
+					this.#active = handle;
+					this.#last = handle;
+					this.#emit();
+				},
+				clearActive: () => {
+					this.#active = undefined;
+					this.#emit();
+				},
+				emit: () => this.#emit(),
+				getActiveChild: () => this.#activeChild,
+				setActiveChild: (child) => {
+					this.#activeChild = child;
+				},
+			},
+			step,
+			workerResult,
+			options,
+		);
 	}
 
 	/**
@@ -739,17 +362,6 @@ export class StepEngine {
 		this.#addActivity(handle, "note", `Steered: ${text.length > 120 ? `${text.slice(0, 119)}…` : text}`);
 	}
 
-	/** Failure-feedback text for a retried step (error first, report tail as fallback). */
-	#retryFeedback(step: PlanStep): { attempt: number; reason: string } {
-		const last = this.#last;
-		const reason =
-			(last && last.stepId === step.id && last.error) ||
-			this.#stepReport(step.id)?.trim() ||
-			(last && last.stepId === step.id && last.status === "aborted" ? "the attempt was aborted (no error recorded)" : undefined) ||
-			"unknown error (no failure detail recorded)";
-		return { attempt: step.attempts, reason: reason.length > RETRY_FEEDBACK_CAP ? reason.slice(0, RETRY_FEEDBACK_CAP - 1) + "…" : reason };
-	}
-
 	/** Abort the currently running step (if any). */
 	async abortActive(): Promise<boolean> {
 		if (!this.#active) return false;
@@ -761,7 +373,7 @@ export class StepEngine {
 		handle.endedAt = Date.now();
 		this.#emit();
 		const artifactPath = this.#writeArtifact(handle);
-		this.#results.set(handle.stepId, handle.finalText ?? "");
+		this.#reports.set(handle.stepId, handle.finalText ?? "");
 		return {
 			stepId: handle.stepId,
 			stepTitle: handle.stepTitle,
@@ -799,111 +411,17 @@ export class StepEngine {
 		});
 	}
 
-	/** Persist a settled reviewer gate as <stepId>-review.md (best-effort). */
-	#writeReviewArtifact(step: PlanStep, handle: RunHandle): { artifactPath?: string } {
-		const resultsDir = this.#deps.resultsDir;
-		if (!resultsDir) return {};
-		const artifactPath = writeResultArtifact({
-			resultsDir,
-			sessionId: this.#deps.getSessionId?.() ?? "current",
-			stepId: step.id,
-			stepTitle: handle.stepTitle,
-			task: handle.task,
-			attempt: 1,
-			status: handle.status,
-			startedAt: handle.startedAt,
-			endedAt: handle.endedAt,
-			childPid: handle.childPid,
-			text: handle.finalText ?? "",
-			error: handle.error,
-			activities: handle.activities,
-			review: true,
-		});
-		return artifactPath ? { artifactPath } : {};
-	}
-
 	/**
 	 * Drop the engine's cached in-memory result for a step (plan editStep on a
 	 * pending step, or remove): a later run must not hand off a stale report
 	 * from the previous life of that step id. Durable artifacts are kept.
 	 */
 	resetStepResult(stepId: string): void {
-		this.#results.delete(stepId);
+		this.#reports.reset(stepId);
 	}
 
 	#addActivity(handle: RunHandle, kind: StepActivity["kind"], label: string): void {
-		handle.activities.push({ at: Date.now(), kind, label });
-		this.#emit();
-	}
-
-	/**
-	 * Resolve one step's report for the handoff/placeholders: the durable
-	 * artifact first (survives session reloads), the in-memory settled map as
-	 * fallback (no resultsDir configured, or artifact missing/empty).
-	 */
-	#stepReport(stepId: string): string | undefined {
-		const resultsDir = this.#deps.resultsDir;
-		if (resultsDir) {
-			try {
-				const stored = readResultReport(resultsDir, this.#deps.getSessionId?.() ?? "current", stepId);
-				if (stored.report.trim().length > 0) return stored.report;
-			} catch {
-				/* no artifact (yet) — fall back to the in-memory map */
-			}
-		}
-		return this.#results.get(stepId);
-	}
-
-	/** Resolve one literal task placeholder against prior step reports. */
-	#resolvePlaceholder(step: PlanStep, ref: string): string {
-		const storePlan = this.#deps.plan.getPlan();
-		if (ref === "previous") {
-			// {previous} = the direct plan predecessor's report; empty when the
-			// step has none (subagents-ex: chain reference unavailable → "").
-			const index = storePlan ? storePlan.steps.findIndex((s) => s.id === step.id) : -1;
-			if (index <= 0) return "";
-			return this.#stepReport(storePlan!.steps[index - 1].id) ?? "";
-		}
-		const target = this.#deps.plan.step(ref);
-		const text = target ? this.#stepReport(target.id) : undefined;
-		if (!target || text == null) {
-			throw new Error(
-				`Task placeholder "{steps.${ref}}" references step ${target?.id ?? ref} without a result yet. Run that step first or remove the placeholder.`,
-			);
-		}
-		return text;
-	}
-
-	/**
-	 * Collect the reports the "Results of previous steps" section carries:
-	 * "deps" = the step's dependsOn, "all" = every settled step before it.
-	 * Each report is truncated to its share of HANDOFF_TOTAL_CAP.
-	 */
-	#collectHandoff(step: PlanStep, mode: HandoffMode): HandoffSection[] {
-		if (mode === "none") return [];
-		const storePlan = this.#deps.plan.getPlan();
-		if (!storePlan) return [];
-		const index = storePlan.steps.findIndex((s) => s.id === step.id);
-		const ids =
-			mode === "all"
-				? storePlan.steps.slice(0, index).filter((s) => s.status === "done" || s.status === "error").map((s) => s.id)
-				: this.#deps.plan.effectiveDependencies(step.id).filter((id) => id !== step.id);
-		const sections: HandoffSection[] = [];
-		for (const id of ids) {
-			const text = this.#stepReport(id);
-			if (!text || text.trim().length === 0) continue;
-			const dep = storePlan.steps.find((s) => s.id === id);
-			sections.push({ stepId: id, stepTitle: dep?.title ?? id, text: text.trim() });
-		}
-		if (sections.length === 0) return [];
-		const perStepCap = Math.max(1, Math.floor(HANDOFF_TOTAL_CAP / sections.length));
-		for (const section of sections) {
-			if (section.text.length > perStepCap) {
-				section.text = section.text.slice(0, perStepCap);
-				section.truncated = true;
-			}
-		}
-		return sections;
+		addActivity(handle, kind, label, () => this.#emit());
 	}
 
 	#recordActivity(handle: RunHandle, event: ChildEvent): void {
@@ -915,62 +433,6 @@ export class StepEngine {
 				/* listeners must never break the run */
 			}
 		}
-		switch (event.type) {
-			case "message_update": {
-				const update = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
-				if (update?.delta) {
-					switch (update.type) {
-						case "text_delta":
-							this.#appendStreaming(handle, "text", update.delta);
-							return;
-						case "thinking_delta":
-							this.#appendStreaming(handle, "thinking", update.delta);
-							return;
-						case "toolcall_delta":
-							this.#appendStreaming(handle, "toolargs", update.delta, TOOL_ARGS_MAX);
-							return;
-					}
-				}
-				return;
-			}
-			case "tool_execution_start": {
-				const label = formatToolCall(String(event.toolName ?? "tool"), event.args ?? event.input);
-				this.#addActivity(handle, "tool_start", label);
-				return;
-			}
-			case "tool_execution_end": {
-				// Mark the most recent matching tool_start as ended; include a short result preview.
-				const name = String(event.toolName ?? event.toolCallId ?? "tool");
-				const preview = resultPreview(event.result);
-				this.#addActivity(
-					handle,
-					"tool_end",
-					preview ? `${event.isError === true ? "✗" : "✓"} ${name}: ${preview}` : name,
-				);
-				return;
-			}
-			case "agent_settled":
-			case "auto_retry_start": {
-				if (event.type === "auto_retry_start") {
-					this.#addActivity(handle, "note", `Retry ${String(event.attempt)}/${String(event.maxAttempts)}: ${String(event.errorMessage)}`);
-				}
-				return;
-			}
-			default:
-				return;
-		}
-	}
-
-	/** Coalesce streaming deltas into the last activity of the same kind (optional char cap). */
-	#appendStreaming(handle: RunHandle, kind: "text" | "thinking" | "toolargs", delta: string, cap?: number): void {
-		const last = handle.activities[handle.activities.length - 1];
-		if (last && last.kind === kind) {
-			if (cap === undefined || last.label.length + delta.length <= cap || last.label.length < cap) {
-				last.label = cap === undefined ? last.label + delta : (last.label + delta).slice(0, cap);
-			}
-			this.#emit();
-		} else {
-			this.#addActivity(handle, kind, cap === undefined ? delta : delta.slice(0, cap));
-		}
+		recordChildEvent(handle, event, { emit: () => this.#emit() });
 	}
 }
