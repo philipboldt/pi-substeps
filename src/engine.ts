@@ -24,6 +24,7 @@ import { buildPlanOverview, buildStepPrompt, expandTaskPlaceholders, type Handof
 import { writeResultArtifact } from "./results.ts";
 import { describeChildEvent } from "./format.ts";
 import { kindDefaultTools, MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus, type StepThinkingLevel } from "./plan.ts";
+import { contractViolationFeedback, resolveOutputContract, validateOutput } from "./output.ts";
 import { addActivity, recordChildEvent } from "./engine/activities.ts";
 import { RunWatchdog } from "./engine/watchdog.ts";
 import { StepReports, collectHandoffSections, resolveStepReport, retryFeedback } from "./engine/reports.ts";
@@ -158,134 +159,169 @@ export class StepEngine {
 		const thinkingLevel = options.thinking ?? step.thinking ?? (agentDef?.thinking as StepThinkingLevel | undefined) ?? this.#deps.thinkingLevel;
 		const tools = options.tools ?? step.tools ?? agentDef?.tools ?? kindDefaultTools(step.kind);
 
-		const handle: RunHandle = {
-			stepId: step.id,
-			stepTitle: step.title,
-			task,
-			status: "running",
-			activities: [],
-			startedAt: Date.now(),
-			revision: 0,
-		};
-		this.#active = handle;
-		this.#last = handle;
+		// Structured output contract (PLAN.md 2.3): the declared step contract, or
+		// the implicit verdict/issues contract of a review-kind step (PLAN.md 2.2).
+		const contract = resolveOutputContract(step);
 
-		plan.markRunning(step.id);
-		handle.attempt = step.attempts;
-		this.#deps.onPlanChanged?.(plan);
-		this.#emit();
-
-		let child: ChildHandle | undefined;
-		// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr, or explicit sink).
-		const debugSink: ((line: string) => void) | undefined =
-			options.eventSink ??
-			(process.env.PI_SUBSTEPS_DEBUG ? (line) => process.stderr.write(line + "\n") : undefined);
-		let unsubscribe: (() => void) | undefined;
-		let aborted = false;
-
-		// Watchdog/limits (subagents-ex semantics): a hard timeout, an idle
-		// watchdog reset by EVERY child event, and an optional turn budget.
-		// Any trigger notes an activity, flips the run into aborted, and
-		// tree-kills the child via its handle (abort → killTree in rpc mode).
-		const watchdog = new RunWatchdog({
-			idleMs: options.idleTimeoutMs ?? this.#deps.idleTimeoutMs ?? configIdleTimeoutMs(),
-			timeoutSec: options.timeoutSec ?? this.#deps.timeoutSec ?? configStepTimeoutSec(),
-			maxTurns: options.maxTurns ?? this.#deps.maxTurns ?? configStepMaxTurns(),
-			signal: options.signal,
-			onStop: (reason, message) => {
-				if (aborted) return;
-				aborted = true;
-				if (reason) handle.stopReason = reason;
-				if (message) this.#addActivity(handle, "note", message);
-				void this.#activeChild?.abort().catch(() => {});
-			},
-		});
-
-		try {
-			child = await this.#createChild({
-				cwd: runCwd,
-				model,
-				thinkingLevel,
-				// Tool selection: an explicit per-run allowlist wins; otherwise a
-				// review/research step falls back to its kind's read-only default
-				// (PLAN.md 2.2), and "work" steps keep pi's default selection.
-				// An agent type's tools sit in between (run > step > agent > kind).
-				tools,
-				handoff: handoffMode,
-				// Agent system prompt (PLAN.md 2.4): replaces the child's base prompt.
-				...(agentDef?.systemPrompt ? { systemPrompt: agentDef.systemPrompt } : {}),
-			});
-			this.#activeChild = child;
-
-			// Managed children (rpc factory) expose their OS pid: show it in the
-			// manager surfaces (widget, overlay, status) before anything else fires.
-			if (typeof child.pid === "number") handle.childPid = child.pid;
-
-			unsubscribe = child.subscribe((event) => {
-				// Every child event is progress: reset the idle watchdog.
-				watchdog.armIdle();
-				if (event.type === "turn_end") watchdog.noteTurn();
-				this.#recordActivity(handle, event);
-				if (debugSink) {
-					try {
-						debugSink(`[substeps] ${describeChildEvent(event)}`);
-					} catch {
-						/* debug sink must never break the run */
-					}
-				}
-			});
-
-			const prompt = buildStepPrompt({
-				goal: storePlan.goal,
+		// One attempt per loop iteration. A contract violation may continue the
+		// loop exactly once, carrying the validation error as retry feedback.
+		let contractFeedback: { attempt: number; reason: string } | undefined;
+		for (;;) {
+			const handle: RunHandle = {
+				stepId: step.id,
 				stepTitle: step.title,
-				stepTask: task,
-				stepNumber: index + 1,
-				stepCount: storePlan.steps.length,
-				planOverview: buildPlanOverview(storePlan.steps),
-				parentContext: options.context,
-				previousResults,
-				...(retryFeedback_ ? { retryFeedback: retryFeedback_ } : {}),
-				...(step.kind ? { stepKind: step.kind } : {}),
-				...(agentDef ? { agent: { name: agentDef.name, ...(agentDef.description ? { description: agentDef.description } : {}) } } : {}),
+				task,
+				status: "running",
+				activities: [],
+				startedAt: Date.now(),
+				revision: 0,
+			};
+			this.#active = handle;
+			this.#last = handle;
+
+			plan.markRunning(step.id);
+			handle.attempt = step.attempts;
+			this.#deps.onPlanChanged?.(plan);
+			this.#emit();
+
+			let child: ChildHandle | undefined;
+			// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr, or explicit sink).
+			const debugSink: ((line: string) => void) | undefined =
+				options.eventSink ??
+				(process.env.PI_SUBSTEPS_DEBUG ? (line) => process.stderr.write(line + "\n") : undefined);
+			let unsubscribe: (() => void) | undefined;
+			let aborted = false;
+
+			// Watchdog/limits (subagents-ex semantics): a hard timeout, an idle
+			// watchdog reset by EVERY child event, and an optional turn budget.
+			// Any trigger notes an activity, flips the run into aborted, and
+			// tree-kills the child via its handle (abort → killTree in rpc mode).
+			const watchdog = new RunWatchdog({
+				idleMs: options.idleTimeoutMs ?? this.#deps.idleTimeoutMs ?? configIdleTimeoutMs(),
+				timeoutSec: options.timeoutSec ?? this.#deps.timeoutSec ?? configStepTimeoutSec(),
+				maxTurns: options.maxTurns ?? this.#deps.maxTurns ?? configStepMaxTurns(),
+				signal: options.signal,
+				onStop: (reason, message) => {
+					if (aborted) return;
+					aborted = true;
+					if (reason) handle.stopReason = reason;
+					if (message) this.#addActivity(handle, "note", message);
+					void this.#activeChild?.abort().catch(() => {});
+				},
 			});
 
-			this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);
-			// Hard timeout: set once, counts from the first prompt.
-			watchdog.armHardTimeout();
-			watchdog.armIdle();
-			await child.prompt(prompt);
+			try {
+				child = await this.#createChild({
+					cwd: runCwd,
+					model,
+					thinkingLevel,
+					// Tool selection: an explicit per-run allowlist wins; otherwise a
+					// review/research step falls back to its kind's read-only default
+					// (PLAN.md 2.2), and "work" steps keep pi's default selection.
+					// An agent type's tools sit in between (run > step > agent > kind).
+					tools,
+					handoff: handoffMode,
+					// Agent system prompt (PLAN.md 2.4): replaces the child's base prompt.
+					...(agentDef?.systemPrompt ? { systemPrompt: agentDef.systemPrompt } : {}),
+				});
+				this.#activeChild = child;
 
-			const finalText = child.getLastAssistantText() ?? "";
-			handle.finalText = finalText;
+				// Managed children (rpc factory) expose their OS pid: show it in the
+				// manager surfaces (widget, overlay, status) before anything else fires.
+				if (typeof child.pid === "number") handle.childPid = child.pid;
 
-			const status: StepStatus = aborted ? "aborted" : "done";
-			handle.status = status;
-			plan.markStatus(step.id, status);
-			this.#deps.onPlanChanged?.(plan);
+				unsubscribe = child.subscribe((event) => {
+					// Every child event is progress: reset the idle watchdog.
+					watchdog.armIdle();
+					if (event.type === "turn_end") watchdog.noteTurn();
+					this.#recordActivity(handle, event);
+					if (debugSink) {
+						try {
+							debugSink(`[substeps] ${describeChildEvent(event)}`);
+						} catch {
+							/* debug sink must never break the run */
+						}
+					}
+				});
 
-			this.#addActivity(handle, "note", status === "aborted" ? "Aborted" : "Finished");
-			return this.#finish(handle);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (aborted) {
-				handle.status = "aborted";
-				handle.error = message;
-				plan.markStatus(step.id, "aborted");
-			} else {
-				handle.status = "error";
-				handle.error = message;
-				plan.markStatus(step.id, "error");
-				this.#addActivity(handle, "note", `Error: ${message}`);
+				const prompt = buildStepPrompt({
+					goal: storePlan.goal,
+					stepTitle: step.title,
+					stepTask: task,
+					stepNumber: index + 1,
+					stepCount: storePlan.steps.length,
+					planOverview: buildPlanOverview(storePlan.steps),
+					parentContext: options.context,
+					previousResults,
+					...(contractFeedback ?? retryFeedback_ ? { retryFeedback: contractFeedback ?? retryFeedback_ } : {}),
+					...(contract ? { output: contract } : {}),
+					...(step.kind ? { stepKind: step.kind } : {}),
+					...(agentDef ? { agent: { name: agentDef.name, ...(agentDef.description ? { description: agentDef.description } : {}) } } : {}),
+				});
+
+				this.#addActivity(handle, "note", `Prompt sent (${prompt.length} chars)`);
+				// Hard timeout: set once, counts from the first prompt.
+				watchdog.armHardTimeout();
+				watchdog.armIdle();
+				await child.prompt(prompt);
+
+				const finalText = child.getLastAssistantText() ?? "";
+				handle.finalText = finalText;
+
+				// Output contract check (PLAN.md 2.3): a settled, non-aborted report
+				// is validated against the step's contract. A violation runs ONE
+				// automatic retry with the validation error as feedback (reuses the
+				// 1.3 failure-feedback machinery); a second violation (or no attempts
+				// left) marks the violation on the result instead of retrying again.
+				let violations: string[] = [];
+				if (contract && !aborted) violations = validateOutput(finalText, contract);
+				if (violations.length > 0) {
+					this.#addActivity(handle, "note", `Output contract violated: ${violations[0]}`);
+					if (contractFeedback === undefined && step.attempts < MAX_STEP_ATTEMPTS) {
+						const reason = contractViolationFeedback(contract!, violations, step.attempts);
+						contractFeedback = { attempt: step.attempts, reason };
+						handle.status = "error";
+						handle.error = reason;
+						handle.endedAt = Date.now();
+						plan.markStatus(step.id, "error");
+						this.#deps.onPlanChanged?.(plan);
+						this.#writeArtifact(handle);
+						this.#addActivity(handle, "note", "Output contract violated — retrying with feedback");
+						this.#emit();
+						continue;
+					}
+					handle.outputViolations = violations;
+				}
+
+				const status: StepStatus = aborted ? "aborted" : "done";
+				handle.status = status;
+				plan.markStatus(step.id, status);
+				this.#deps.onPlanChanged?.(plan);
+
+				this.#addActivity(handle, "note", status === "aborted" ? "Aborted" : "Finished");
+				return this.#finish(handle);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (aborted) {
+					handle.status = "aborted";
+					handle.error = message;
+					plan.markStatus(step.id, "aborted");
+				} else {
+					handle.status = "error";
+					handle.error = message;
+					plan.markStatus(step.id, "error");
+					this.#addActivity(handle, "note", `Error: ${message}`);
+				}
+				this.#deps.onPlanChanged?.(plan);
+				return this.#finish(handle);
+			} finally {
+				unsubscribe?.();
+				watchdog.dispose();
+				child?.dispose();
+				this.#activeChild = undefined;
+				this.#active = undefined;
+				this.#emit();
 			}
-			this.#deps.onPlanChanged?.(plan);
-			return this.#finish(handle);
-		} finally {
-			unsubscribe?.();
-			watchdog.dispose();
-			child?.dispose();
-			this.#activeChild = undefined;
-			this.#active = undefined;
-			this.#emit();
 		}
 	}
 
@@ -386,6 +422,7 @@ export class StepEngine {
 			...(artifactPath ? { artifactPath } : {}),
 			...(handle.attempt != null ? { attempt: handle.attempt } : {}),
 			...(handle.stopReason ? { stopReason: handle.stopReason } : {}),
+			...(handle.outputViolations ? { outputViolations: [...handle.outputViolations] } : {}),
 		};
 	}
 

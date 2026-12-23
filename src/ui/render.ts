@@ -68,13 +68,17 @@ export function renderStatus(planObject: Plan | undefined, run: RunHandle | unde
 export function renderStepResult(result: StepResult): string {
 	const attemptNote = result.attempt != null && result.attempt > 1 ? ` · attempt ${result.attempt}/${MAX_STEP_ATTEMPTS}` : "";
 	const stopNote = result.stopReason ? ` · stopped by ${result.stopReason === "max_turns" ? "turn budget" : `${result.stopReason} watchdog`}` : "";
-	const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}${attemptNote}${stopNote}`;
+	const contractNote = result.outputViolations?.length ? ` · output contract violated` : "";
+	const head = `Step ${result.stepId} — ${result.stepTitle}\nStatus: ${result.status} · ${formatDuration(result.durationMs)}${attemptNote}${stopNote}${contractNote}`;
 	let body: string;
 	if (result.status === "error") {
 		body = `${head}\n\nError:\n${result.error ?? "unknown"}`;
 	} else {
 		const text = result.text.trim() || "(no final report from subagent)";
 		body = `${head}\n\nSubagent report:\n${truncateText(text, 8000, 120)}`;
+	}
+	if (result.outputViolations?.length) {
+		body += `\n\nOutput contract violated (report kept as-is):\n${result.outputViolations.map((violation) => `- ${violation}`).join("\n")}`;
 	}
 	// The preview above is capped at 8k chars; the full report + activity log
 	// always live in the durable artifact (when the write succeeded).
@@ -123,6 +127,9 @@ export function renderSequenceResult(result: SequenceResult): string {
 			lines.push(`  Error: ${truncateText(outcome.error ?? "unknown", 500, 60)}`);
 		} else if (outcome.textPreview !== "(no final report)") {
 			lines.push(`  ${truncateText(outcome.textPreview, 300, 60)}`);
+		}
+		if (outcome.outputViolations?.length) {
+			lines.push(`  ⚠ output contract violated: ${truncateText(outcome.outputViolations[0], 300, 60)}`);
 		}
 		if (outcome.artifactPath) {
 			lines.push(`  Full report: ${outcome.artifactPath} (substeps_result { step: "${outcome.stepId}" })`);

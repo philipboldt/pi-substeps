@@ -254,3 +254,51 @@ describe("substeps_plan agent + config fields (2.4/1.5)", () => {
 		expect(JSON.stringify(result)).toContain("non-empty agent");
 	});
 });
+
+describe("substeps_plan tool — output contracts (2.3)", () => {
+	it("op 'set' stores the contract and the summary marks it", async () => {
+		const { tools, plan } = makeTools();
+		const { ctx } = fakeCtx();
+		const result = await tools.get("substeps_plan")!.definition.execute(
+			"tc1",
+			{
+				goal: "Ship it",
+				steps: [
+					{ title: "Build", task: "Do" },
+					{ title: "Review", task: "Check", output: { format: "json", schema: { required: ["verdict", "issues"] } } },
+				],
+			},
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(plan.step("s2")!.output).toEqual({ format: "json", schema: { required: ["verdict", "issues"] } });
+		expect(result.content[0].text).toContain("{json}");
+	});
+
+	it("op 'editStep' sets and clears the contract", async () => {
+		const { tools, plan } = makeTools();
+		const { ctx } = fakeCtx();
+		const exec = tools.get("substeps_plan")!.definition.execute.bind(tools.get("substeps_plan")!.definition);
+		await exec("tc1", { goal: "Ship it", steps: [{ title: "A", task: "a" }] }, undefined, undefined, ctx);
+		const set = await exec("tc2", { op: "editStep", step: "s1", output: { format: "json", schema: { required: ["x"] } } }, undefined, undefined, ctx);
+		expect(set.content[0].text).toContain("Edited step s1.");
+		expect(plan.step("s1")!.output).toEqual({ format: "json", schema: { required: ["x"] } });
+		const cleared = await exec("tc3", { op: "editStep", step: "s1", output: null }, undefined, undefined, ctx);
+		expect(cleared.content[0].text).toContain("Edited step s1.");
+		expect(plan.step("s1")!.output).toBeUndefined();
+	});
+
+	it("an invalid contract declaration surfaces as a tool error", async () => {
+		const { tools } = makeTools();
+		const { ctx } = fakeCtx();
+		const result = await tools.get("substeps_plan")!.definition.execute(
+			"tc1",
+			{ goal: "Ship it", steps: [{ title: "A", task: "a", output: { format: "yaml" } }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(result.content[0].text).toContain('output format "yaml"');
+	});
+});

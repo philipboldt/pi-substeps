@@ -55,7 +55,7 @@ By default each step runs in **one managed child process** —
 
 | Tool | Purpose |
 |---|---|
-| `substeps_plan` | `{ goal, steps, op?, clear? }` — create or edit the plan. Ops: `set` (default, replace), `add`, `remove`, `reorder`, `editStep`; `clear: true` drops the plan. Steps carry optional `dependsOn`, `kind`, `agent`, and per-step `model`/`thinking`/`tools` overrides. |
+| `substeps_plan` | `{ goal, steps, op?, clear? }` — create or edit the plan. Ops: `set` (default, replace), `add`, `remove`, `reorder`, `editStep`; `clear: true` drops the plan. Steps carry optional `dependsOn`, `kind`, `agent`, `output`, and per-step `model`/`thinking`/`tools` overrides. |
 | `substeps_status` | Plan + step statuses + attempts + active/last run |
 | `substeps_step` | `{ step, task?, context?, handoff?, retry?, model?, thinking?, tools?, cwd?, watch? }` — run one step with a fresh subagent |
 | `substeps_run` | `{ from?, until?, review?, context?, watch? }` — auto-advance: the engine drives a range of steps itself (see below) |
@@ -72,6 +72,30 @@ By default each step runs in **one managed child process** —
   ecosystem-standard convention, no new format.
 - Per-step `model` / `thinking` / `tools` / `cwd` overrides. Precedence:
   step param (`substeps_step`) > plan step field > agent type > engine default.
+
+### Structured output contracts
+
+A step can declare the shape of its final report (opt-in, no Ajv in v1):
+
+```jsonc
+// substeps_plan steps: [{ ...,
+//   output: { format: "json", schema: { required: ["summary", "files"], description: "..." } }
+// }]
+```
+
+- The contract is embedded in the child prompt ("## Output contract (validated)").
+  After the child settles, its final message is validated: JSON-parse + top-level
+  object + required-keys check (a fenced ```json block is accepted).
+- **On a violation: one automatic retry** with the validation error appended as
+  failure feedback (the same retry machinery as `retry: true`). A second
+  violation marks `outputViolations` on the step result — the report is kept,
+  the problems are listed in the tool result and the step artifact.
+- **Review-kind steps get an implicit verdict contract** for free: the first
+  line must be `Verdict: pass` / `Verdict: fail`, followed by a `## Issues`
+  list (or `none`). A declared `output` contract wins over the implicit one;
+  `editStep { output: null }` drops it again.
+- The attempt cap (max 3) applies: a violation on the last attempt is marked,
+  not retried.
 
 ### Auto-advance (`substeps_run`)
 

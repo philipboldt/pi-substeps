@@ -278,3 +278,38 @@ describe("agent section (2.4)", () => {
 		expect(overview).toContain("- [pending] s2: Review [review] @reviewer");
 		expect(overview).toContain("- [done] s1: Scout");
 	});
+
+describe("output contract in the prompt (2.3)", () => {
+	it("a json contract renders a validated contract section", () => {
+		const prompt = buildStepPrompt(
+			basePrompt({ output: { kind: "json", schema: { required: ["summary"], description: "Short report." } } }),
+		);
+		expect(prompt).toContain("## Output contract (validated)");
+		expect(prompt).toContain('"summary"');
+		expect(prompt).toContain("Short report.");
+		expect(prompt).toContain("one automatic retry");
+		// The reporting section points at the contract.
+		expect(prompt).toContain("Produce the report as JSON that satisfies the output contract above");
+		expect(prompt).not.toContain("- Files created/changed (paths)");
+	});
+
+	it("a verdict contract keeps the review reporting shape", () => {
+		const prompt = buildStepPrompt(basePrompt({ stepKind: "review", output: { kind: "verdict" } }));
+		expect(prompt).toContain("## Output contract (validated)");
+		expect(prompt).toContain("End with a concise review report that satisfies the output contract above:");
+		expect(prompt).toContain("FIRST line");
+	});
+
+	it("no contract → no contract section", () => {
+		expect(buildStepPrompt(basePrompt())).not.toContain("## Output contract");
+	});
+
+	it("the plan overview marks contracted steps", () => {
+		expect(
+			buildPlanOverview([
+				{ id: "s1", title: "A", status: "done" },
+				{ id: "s2", title: "B", status: "pending", output: { format: "json" } },
+			]),
+		).toBe("- [done] s1: A\n- [pending] s2: B {json}");
+	});
+});

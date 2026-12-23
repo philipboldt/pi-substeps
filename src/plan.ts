@@ -10,6 +10,8 @@
  * the freshest persisted entry instead of trusting entry position.
  */
 
+import { validateContractDefinition, type StepOutputContract } from "./output.ts";
+
 export type StepStatus = "pending" | "running" | "done" | "error" | "aborted";
 
 /** Cap on a step's attempts (substeps-ex retries convention: max 3 total). */
@@ -66,6 +68,13 @@ export interface PlanStep {
 	thinking?: StepThinkingLevel;
 	/** Tool allowlist override for this step's child (beats the kind default). */
 	tools?: string[];
+	/**
+	 * Structured output contract (PLAN.md 2.3): the child's final message is
+	 * validated against it; a violation triggers one automatic retry with the
+	 * validation error as feedback. A review-kind step without one falls back
+	 * to the implicit verdict/issues contract (PLAN.md 2.2).
+	 */
+	output?: StepOutputContract;
 }
 
 export interface Plan {
@@ -99,6 +108,8 @@ export interface PlanStepInput {
 	thinking?: StepThinkingLevel;
 	/** Tool allowlist override for this step's child. */
 	tools?: string[];
+	/** Structured output contract for the step's final report (PLAN.md 2.3). */
+	output?: StepOutputContract;
 }
 
 /** Field patch for editStep; at least one field must be present. */
@@ -111,6 +122,8 @@ export interface PlanStepPatch {
 	model?: string;
 	thinking?: StepThinkingLevel;
 	tools?: string[];
+	/** New output contract; null drops it again. */
+	output?: StepOutputContract | null;
 }
 
 /** Result of a PlanStore mutation: the plan plus whether the target step was reset. */
@@ -154,6 +167,7 @@ export class PlanStore {
 			...stepConfigFields(step),
 		}));
 		this.#resolveDependencies(built, built);
+
 
 		this.#plan = {
 			goal: goal.trim(),
@@ -290,6 +304,9 @@ export class PlanStore {
 			}
 			step.tools = patch.tools.map((tool) => tool.trim());
 		}
+		if (patch.output !== undefined) {
+			step.output = patch.output === null ? undefined : validateContractDefinition(step.title, patch.output);
+		}
 		if (
 			patch.title === undefined &&
 			patch.task === undefined &&
@@ -298,9 +315,10 @@ export class PlanStore {
 			patch.agent === undefined &&
 			patch.model === undefined &&
 			patch.thinking === undefined &&
-			patch.tools === undefined
+			patch.tools === undefined &&
+			patch.output === undefined
 		) {
-			throw new Error("editStep needs at least one of title, task, dependsOn, kind, agent, model, thinking, or tools");
+			throw new Error("editStep needs at least one of title, task, dependsOn, kind, agent, model, thinking, tools, or output");
 		}
 		const resetResult = step.status !== "done";
 		this.#bump();
@@ -490,15 +508,17 @@ function validateStepInput(step: PlanStepInput): void {
 			if (typeof tool !== "string" || tool.trim().length === 0) throw new Error(`Step "${step.title}" has an invalid tools entry`);
 		}
 	}
+	if (step.output !== undefined) validateContractDefinition(step.title, step.output);
 }
 
 /** Optional per-step config fields carried onto a freshly built step. */
-function stepConfigFields(step: PlanStepInput): Pick<PlanStep, "agent" | "model" | "thinking" | "tools"> | Record<string, never> {
+function stepConfigFields(step: PlanStepInput): Pick<PlanStep, "agent" | "model" | "thinking" | "tools" | "output"> | Record<string, never> {
 	return {
 		...(step.agent !== undefined ? { agent: step.agent.trim() } : {}),
 		...(step.model !== undefined ? { model: step.model.trim() } : {}),
 		...(step.thinking !== undefined ? { thinking: step.thinking } : {}),
 		...(step.tools !== undefined ? { tools: step.tools.map((tool) => tool.trim()) } : {}),
+		...(step.output !== undefined ? { output: validateContractDefinition(step.title, step.output) } : {}),
 	};
 }
 

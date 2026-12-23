@@ -1085,3 +1085,133 @@ describe("runSequence — auto-advance loop (1.6)", () => {
 		await step;
 	});
 });
+
+describe("structured output contracts (2.3)", () => {
+	/** Engine over a one-step plan; each spawned child returns the next scripted text. */
+	function makeContractEngine(stepInput: Record<string, unknown>, texts: string[], opts: { hold?: boolean } = {}) {
+		const plan = new PlanStore();
+		plan.setPlan("Goal", [{ title: "Do it", task: "Do the thing", ...stepInput } as never]);
+		const children: FakeChild[] = [];
+		let spawned = 0;
+		const engine = new StepEngine({
+			plan,
+			createChild: async () => {
+				const child = new FakeChild({ autoRelease: !opts.hold });
+				child.text = texts[Math.min(spawned, texts.length - 1)];
+				spawned += 1;
+				children.push(child);
+				return child;
+			},
+		});
+		return { engine, plan, children };
+	}
+
+	const jsonContract = { format: "json", schema: { required: ["summary", "files"] } };
+	const validJson = '{"summary": "done", "files": ["a.ts"]}';
+	const badJson = '{"summary": "done"}';
+
+	it("embeds the contract in the prompt and validates a conforming report", async () => {
+		const { engine, children } = makeContractEngine({ output: jsonContract }, [validJson]);
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(result.attempt).toBe(1);
+		expect(result.outputViolations).toBeUndefined();
+		expect(children).toHaveLength(1);
+		const prompt = children[0].prompts[0];
+		expect(prompt).toContain("## Output contract (validated)");
+		expect(prompt).toContain('"summary", "files"');
+		expect(prompt).toContain("Produce the report as JSON");
+	});
+
+	it("retries once with the validation error as feedback, then settles", async () => {
+		const { engine, plan, children } = makeContractEngine({ output: jsonContract }, [badJson, validJson]);
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(result.attempt).toBe(2);
+		expect(plan.step("s1")!.attempts).toBe(2);
+		expect(result.outputViolations).toBeUndefined();
+		expect(children).toHaveLength(2);
+		// The retry prompt carries the contract + the violation feedback.
+		const prompt = children[1].prompts[0];
+		expect(prompt).toContain("## Output contract (validated)");
+		expect(prompt).toContain("Output contract violated (attempt 1)");
+		expect(prompt).toContain('missing the required key "files"');
+		expect(prompt).toContain("do not redo the work itself");
+		// The retry attempt's own trace still records its prompt + settle.
+		expect(result.activities.some((a) => a.kind === "note" && a.label.startsWith("Prompt sent"))).toBe(true);
+	});
+
+	it("a second violation marks the violation on the result (no third attempt)", async () => {
+		const { engine, plan, children } = makeContractEngine({ output: jsonContract }, [badJson, "not json at all"]);
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(result.attempt).toBe(2);
+		expect(plan.step("s1")!.attempts).toBe(2);
+		expect(children).toHaveLength(2);
+		expect(result.outputViolations).toEqual(["The final message is not a valid JSON document (the final message does not parse as JSON). It must be a single JSON object."]);
+	});
+
+	it("accepts a fenced ```json block as a conforming report", async () => {
+		const { engine, children } = makeContractEngine({ output: jsonContract }, [`Sure:\n\`\`\`json\n${validJson}\n\`\`\``]);
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(result.outputViolations).toBeUndefined();
+		expect(children).toHaveLength(1);
+	});
+
+	it("review kinds get the implicit verdict contract (2.2)", async () => {
+		const goodVerdict = "Verdict: pass\n\n## Issues\n\nnone\n";
+		// Violating report first, then a conforming one.
+		const { engine, children } = makeContractEngine({ kind: "review" }, ["Fake final report.", goodVerdict]);
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(result.attempt).toBe(2);
+		expect(children).toHaveLength(2);
+		const prompt = children[0].prompts[0];
+		expect(prompt).toContain("## Output contract (validated)");
+		expect(prompt).toContain("Verdict: pass");
+		expect(children[1].prompts[0]).toContain("first non-empty line must be the verdict");
+	});
+
+	it("a review step whose report already conforms needs no retry", async () => {
+		const { engine, children } = makeContractEngine({ kind: "review" }, ["Verdict: fail\n\n## Issues\n\n1. src/a.ts — bug (high)"]);
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(result.attempt).toBe(1);
+		expect(children).toHaveLength(1);
+	});
+
+	it("an aborted run skips the contract check (no retry)", async () => {
+		const { engine, children } = makeContractEngine({ output: jsonContract }, [badJson, validJson], { hold: true });
+		const controller = new AbortController();
+		const run = engine.runStep(1, { signal: controller.signal });
+		await vi_waitFor(() => children.length === 1);
+		controller.abort();
+		await vi_waitFor(() => children[0].aborted > 0);
+		children[0].release();
+		const result = await run;
+		expect(result.status).toBe("aborted");
+		expect(result.outputViolations).toBeUndefined();
+		expect(children).toHaveLength(1);
+	});
+
+	it("no automatic retry when the attempt cap is already reached", async () => {
+		const { engine, plan, children } = makeContractEngine({ output: jsonContract }, [badJson, validJson]);
+		// Pre-consume one attempt so the violation lands on the cap (3).
+		plan.step("s1")!.attempts = 2;
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(result.attempt).toBe(3);
+		expect(children).toHaveLength(1);
+		expect(result.outputViolations).toHaveLength(1);
+		expect(result.outputViolations![0]).toContain('missing the required key "files"');
+	});
+
+	it("a declared contract on a work step beats the (absent) implicit one", async () => {
+		const { engine, children } = makeContractEngine({ kind: "work", output: jsonContract }, [validJson]);
+		const result = await engine.runStep(1);
+		expect(result.status).toBe("done");
+		expect(children[0].prompts[0]).toContain('"summary", "files"');
+		expect(children[0].prompts[0]).not.toContain("## Output contract (validated)\n\nYour final message is machine-checked against this contract; a violation triggers\none automatic retry with the validation error as feedback:\n\n- FIRST line");
+	});
+});

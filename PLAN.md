@@ -163,11 +163,13 @@ our crash recovery, and job-style log files.
         output contract = verdict + issues list (stew675 pattern).
       - `research`: read-only tools (read/ls/find/grep/web), no bash.
       This also enables auto-inserted review passes in 1.6.
-- [ ] **2.3 Structured output contract (opt-in).**
+- [x] **2.3 Structured output contract (opt-in).**
       `substeps_plan { steps: [{ …, output?: { format: "json", schema?: … } }] }`.
       Validate the child's final message; on mismatch, one automatic retry with
       the validation error as feedback (reuse 1.3 machinery). Start without Ajv:
-      JSON-parse + required-keys check is enough for v1.
+      JSON-parse + required-keys check is enough for v1. *(Done: src/output.ts;
+      a second violation marks `outputViolations` on the result; review kinds
+      carry the implicit verdict/issues contract.)*
 - [x] **2.4 Agent types via `.pi/agents` frontmatter** (ecosystem standard).
       `substeps_plan { steps: [{ agent: "reviewer", … }] }` resolves a custom
       system prompt/model/tools from the project's agents dir; fall back to the

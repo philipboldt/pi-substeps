@@ -39,6 +39,8 @@ export interface RunHandle {
 	attempt?: number;
 	/** Set when a watchdog/limit stopped the run (status settles as "aborted"). */
 	stopReason?: WatchdogStopReason;
+	/** Output-contract problems of the final report (PLAN.md 2.3; marked, not retried again). */
+	outputViolations?: string[];
 }
 
 export interface StepResult {
@@ -57,6 +59,12 @@ export interface StepResult {
 	attempt?: number;
 	/** Set when a watchdog/limit stopped the run. */
 	stopReason?: WatchdogStopReason;
+	/**
+	 * Output-contract problems of the final report (PLAN.md 2.3): the step ran
+	 * (and possibly auto-retried once) but the report still violates its
+	 * declared contract. Marked on the result; the report text is kept.
+	 */
+	outputViolations?: string[];
 }
 
 export interface RunStepOptions {
@@ -150,6 +158,8 @@ export interface SequenceStepOutcome {
 	artifactPath?: string;
 	/** Capped preview of the worker's final report. */
 	textPreview: string;
+	/** Output-contract problems of the final report, when still violated (PLAN.md 2.3). */
+	outputViolations?: string[];
 	/** Present only in review:"agent" mode. */
 	review?: SequenceReviewOutcome;
 }

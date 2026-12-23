@@ -354,3 +354,44 @@ describe("per-step config fields (1.5) + agent (2.4)", () => {
 		expect(restored.step("s1")).toMatchObject({ agent: "reviewer", model: "m", thinking: "low", tools: ["read"] });
 	});
 });
+
+describe("structured output contracts (2.3)", () => {
+	it("setPlan carries the normalized output contract onto the step", () => {
+		const store = new PlanStore();
+		const plan = store.setPlan("Goal", [
+			{ title: "Report", task: "Do it", output: { format: "json", schema: { required: [" summary ", "issues"], description: " The verdict. " } } },
+		]);
+		expect(plan.steps[0].output).toEqual({ format: "json", schema: { required: ["summary", "issues"], description: "The verdict." } });
+	});
+
+	it("add carries output; a step without one stays undefined", () => {
+		const store = new PlanStore();
+		store.setPlan("Goal", [{ title: "A", task: "a" }]);
+		const plan = store.add([{ title: "B", task: "b", output: { format: "json" } }]);
+		expect(plan.steps[0].output).toBeUndefined();
+		expect(plan.steps[1].output).toEqual({ format: "json" });
+	});
+
+	it("setPlan/add validate the contract declaration", () => {
+		const store = new PlanStore();
+		store.setPlan("Goal", [{ title: "Seed", task: "s" }]);
+		expect(() => store.setPlan("Goal", [{ title: "A", task: "a", output: { format: "yaml" } as never }])).toThrow('output format "yaml"');
+		expect(() => store.add([{ title: "B", task: "b", output: "json" as never }])).toThrow("invalid output contract");
+	});
+
+	it("editStep sets and clears the contract (null drops it)", () => {
+		const store = new PlanStore();
+		store.setPlan("Goal", [{ title: "A", task: "a", output: { format: "json", schema: { required: ["x"] } } }]);
+		const cleared = store.editStep("s1", { output: null });
+		expect(cleared.step.output).toBeUndefined();
+		const set = store.editStep("s1", { output: { format: "json", schema: { description: "d" } } });
+		expect(set.step.output).toEqual({ format: "json", schema: { description: "d" } });
+	});
+
+	it("the contract survives serialize/restore (adopt)", () => {
+		const store = new PlanStore();
+		store.setPlan("Goal", [{ title: "A", task: "a", output: { format: "json", schema: { required: ["x"] } } }]);
+		const restored = PlanStore.restore(store.toJSON());
+		expect(restored.step("s1")!.output).toEqual({ format: "json", schema: { required: ["x"] } });
+	});
+});

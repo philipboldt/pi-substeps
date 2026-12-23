@@ -10,6 +10,7 @@
  */
 
 import type { StepKind } from "./plan.ts";
+import { contractPromptLines, type ResolvedOutputContract } from "./output.ts";
 
 /** Which earlier step reports the child prompt includes automatically. */
 export type HandoffMode = "all" | "deps" | "none";
@@ -47,6 +48,12 @@ export interface StepPrompt {
 	retryFeedback?: { attempt: number; reason: string };
 	/** Step kind: work (default) | review | research. */
 	stepKind?: StepKind;
+	/**
+	 * Effective structured output contract (PLAN.md 2.3): declared on the step
+	 * or implicit for review kinds. Rendered as a validated "## Output
+	 * contract" section; the engine validates the final message against it.
+	 */
+	output?: ResolvedOutputContract;
 	/**
 	 * Resolved agent type (PLAN.md 2.4): the step names an agent from
 	 * .pi/agents. Its system prompt reaches the child via CreateChildOptions;
@@ -99,6 +106,10 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 		);
 	}
 
+	if (prompt.output) {
+		parts.push("", ...contractPromptLines(prompt.output));
+	}
+
 	if (prompt.parentContext && prompt.parentContext.trim().length > 0) {
 		parts.push("", "## Context from the orchestrator", prompt.parentContext.trim());
 	}
@@ -132,7 +143,13 @@ export function buildStepPrompt(prompt: StepPrompt): string {
 	parts.push(
 		"",
 		"## Reporting",
-		...(prompt.stepKind === "review"
+		...(prompt.output
+			? [
+					prompt.output.kind === "verdict"
+						? "End with a concise review report that satisfies the output contract above:"
+						: "Produce the report as JSON that satisfies the output contract above (what you did, files, tests, open questions go inside the document):",
+				]
+			: prompt.stepKind === "review"
 			? [
 					"End with a concise review report whose FIRST line is the verdict:",
 					"",
@@ -209,12 +226,13 @@ export function buildReviewPrompt(prompt: ReviewPrompt): string {
 	return parts.join("\n");
 }
 
-export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string; kind?: string; agent?: string }>): string {
+export function buildPlanOverview(steps: Array<{ id: string; title: string; status: string; kind?: string; agent?: string; output?: unknown }>): string {
 	return steps
 		.map((step) => {
 			const kind = step.kind && step.kind !== "work" ? ` [${step.kind}]` : "";
 			const agent = step.agent ? ` @${step.agent}` : "";
-			return `- [${step.status}] ${step.id}: ${step.title}${kind}${agent}`;
+			const contract = step.output ? " {json}" : "";
+			return `- [${step.status}] ${step.id}: ${step.title}${kind}${agent}${contract}`;
 		})
 		.join("\n");
 }

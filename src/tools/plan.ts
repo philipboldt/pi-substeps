@@ -14,6 +14,7 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { STEP_KINDS, STEP_THINKING_LEVELS, type PlanStepInput } from "../plan.ts";
+import type { StepOutputContract } from "../output.ts";
 import { errorResult } from "../ui/render.ts";
 import type { SubstepsToolContext } from "./context.ts";
 
@@ -45,6 +46,26 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 		model: Type.Optional(Type.String({ description: "Model override for this step's child (beats the agent/engine default)" })),
 		thinking: Type.Optional(Type.Union(STEP_THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "Thinking-level override for this step's child" })),
 		tools: Type.Optional(Type.Array(Type.String(), { description: "Tool allowlist override for this step's child (beats the kind default)" })),
+		output: Type.Optional(
+			Type.Object(
+				{
+					format: Type.Union([Type.Literal("json")], { description: "Output format. v1: 'json' — the child's final message must be a single valid JSON document." }),
+					schema: Type.Optional(
+						Type.Object(
+							{
+								required: Type.Optional(Type.Array(Type.String(), { description: "Top-level JSON keys the final message must carry" })),
+								description: Type.Optional(Type.String({ description: "What the JSON output should contain (embedded in the child prompt)" })),
+							},
+							{ additionalProperties: false },
+						),
+					),
+				},
+				{
+					additionalProperties: false,
+					description: "Structured output contract (PLAN.md 2.3): the child's final message is validated; a violation triggers one automatic retry with the validation error. A review-kind step without one gets the implicit verdict/issues contract.",
+				},
+			),
+		),
 	});
 
 	/** Render the plan summary shared by all ops. */
@@ -54,7 +75,8 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 		const lines = planObject.steps.map((s, i) => {
 			const kind = s.kind && s.kind !== "work" ? ` [${s.kind}]` : "";
 			const agent = s.agent ? ` @${s.agent}` : "";
-			return `${i + 1}. [${s.id}] ${s.title}${kind}${agent} — ${s.status}`;
+			const contract = s.output ? " {json}" : "";
+			return `${i + 1}. [${s.id}] ${s.title}${kind}${agent}${contract} — ${s.status}`;
 		});
 		return `Plan: ${planObject.goal} (${planObject.steps.length} steps)\n\n${lines.join("\n")}\n\nRun a step with substeps_step, review the result, then continue.`;
 	};
@@ -63,7 +85,7 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 		name: "substeps_plan",
 		label: "Substeps: plan",
 		description:
-			"Create or edit the ordered plan of steps for sequential subagents. op 'set' (default) replaces the whole plan; 'add' appends steps; 'remove' deletes steps by ref; 'reorder' reorders; 'editStep' patches one step (title/task/dependsOn/kind/agent/model/thinking/tools — a done step keeps its result); clear: true drops the plan. A step may set kind (work|review|research) and agent ('.pi/agents/<name>.md' frontmatter) plus per-step model/thinking/tools overrides. Each step runs with its own fresh subagent (clean context), one at a time.",
+			"Create or edit the ordered plan of steps for sequential subagents. op 'set' (default) replaces the whole plan; 'add' appends steps; 'remove' deletes steps by ref; 'reorder' reorders; 'editStep' patches one step (title/task/dependsOn/kind/agent/model/thinking/tools/output — a done step keeps its result); clear: true drops the plan. A step may set kind (work|review|research) and agent ('.pi/agents/<name>.md' frontmatter) plus per-step model/thinking/tools overrides. A step may also declare an output contract (output: { format: 'json', schema: { required?: [...], description?: ... } }): the child's final message is validated against it; a violation triggers one automatic retry with the validation error. Review-kind steps get an implicit verdict/issues contract. Each step runs with its own fresh subagent (clean context), one at a time.",
 		parameters: Type.Object({
 			op: Type.Optional(
 				Type.Union([Type.Literal("set"), Type.Literal("add"), Type.Literal("remove"), Type.Literal("reorder"), Type.Literal("editStep")], {
@@ -86,6 +108,29 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 			model: Type.Optional(Type.String({ description: "New model override (op 'editStep')" })),
 			thinking: Type.Optional(Type.Union(STEP_THINKING_LEVELS.map((level) => Type.Literal(level)), { description: "New thinking-level override (op 'editStep')" })),
 			tools: Type.Optional(Type.Array(Type.String(), { description: "New tool allowlist override (op 'editStep')" })),
+			output: Type.Optional(
+				Type.Union(
+					[
+						Type.Object(
+							{
+								format: Type.Union([Type.Literal("json")], { description: "Output format. v1: 'json'." }),
+								schema: Type.Optional(
+									Type.Object(
+										{
+											required: Type.Optional(Type.Array(Type.String(), { description: "Top-level JSON keys the final message must carry" })),
+											description: Type.Optional(Type.String({ description: "What the JSON output should contain" })),
+										},
+										{ additionalProperties: false },
+									),
+								),
+							},
+							{ additionalProperties: false },
+						),
+						Type.Null(),
+					],
+					{ description: "New structured output contract (op 'editStep'); null drops it again." },
+				),
+			),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			const op = params.op ?? "set";
@@ -156,6 +201,7 @@ export function createSubstepsPlanTool(deps: SubstepsToolContext) {
 					...(params.model !== undefined ? { model: params.model } : {}),
 					...(params.thinking !== undefined ? { thinking: params.thinking } : {}),
 					...(params.tools !== undefined ? { tools: params.tools } : {}),
+					...(params.output !== undefined ? { output: params.output as StepOutputContract | null } : {}),
 				});
 				if (outcome.resetResult) engine.resetStepResult(outcome.step.id);
 				const planObject = plan.getPlan()!;

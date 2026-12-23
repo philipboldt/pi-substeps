@@ -116,6 +116,7 @@ export async function runSequenceRange(host: SequenceHost, plan: PlanStore, stor
 		...(result.stopReason ? { stopReason: result.stopReason } : {}),
 		...(result.error ? { error: result.error } : {}),
 		...(result.artifactPath ? { artifactPath: result.artifactPath } : {}),
+		...(result.outputViolations ? { outputViolations: result.outputViolations } : {}),
 		textPreview: previewText(result.text),
 	});
 
