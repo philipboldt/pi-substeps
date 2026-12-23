@@ -212,7 +212,14 @@ our crash recovery, and job-style log files.
       model catalog.)* Sum child `usage` (tokens/cost) per step and roll
       into plan status + status tool ("plan cost so far"). Engine event listener
       reads `message_end`/usage events from the child stream.
-- [ ] **3.6 Event bus (small).** Emit `substeps:run_started|updated|settled` via
+- [x] **3.6 Event bus (small).** *(Covered: `src/events.ts` wraps `pi.events`
+      into a typed bus; the engine publishes `substeps:run_started` at a run's
+      first emit (workers + reviewer gates), `substeps:run_updated` on every
+      engine emit while live, and `substeps:run_settled` exactly once per run
+      handle with final duration/usage. Payload = run-handle snapshot
+      (stepId/status/revision/durations/stopReason/error/usage/activityCount/
+      lastActivity/childPid). Additive: onUpdate/onEvent subscribers and
+      `PI_SUBSTEPS_DEBUG` untouched.)* Emit `substeps:run_started|updated|settled` via
       `pi.events` so other extensions (and the wt watcher) can subscribe instead
       of scraping stderr; keep `PI_SUBSTEPS_DEBUG` as the debug path.
 

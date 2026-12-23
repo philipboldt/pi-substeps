@@ -12,6 +12,8 @@ export function mockPi() {
 	const shortcuts: Array<{ shortcut: string; options: any }> = [];
 	const entries: Array<{ customType: string; data: unknown }> = [];
 	const sessionStartHandlers: Array<(event: unknown, ctx: unknown) => Promise<void>> = [];
+	/** pi.events bus events (PLAN 3.6 wiring tests). */
+	const busEvents: Array<{ channel: string; data: unknown }> = [];
 
 	const pi = {
 		registerTool(definition: any) {
@@ -29,9 +31,15 @@ export function mockPi() {
 		on(event: string, handler: (e: unknown, ctx: unknown) => Promise<void>) {
 			if (event === "session_start") sessionStartHandlers.push(handler);
 		},
+		events: {
+			emit: (channel: string, data: unknown) => {
+				busEvents.push({ channel, data });
+			},
+			on: () => () => {},
+		},
 	} as unknown as ExtensionAPI;
 
-	return { pi, tools, commands, shortcuts, entries, sessionStartHandlers };
+	return { pi, tools, commands, shortcuts, entries, sessionStartHandlers, busEvents };
 }
 
 /** Non-TUI context with notification recording (print mode default). */

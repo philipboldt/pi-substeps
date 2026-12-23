@@ -52,7 +52,7 @@ export class FakeStepChild implements ChildHandle {
 
 /** Extension wired to a fake child factory; returns everything the tests assert on. */
 export function makeExtension(childPid?: number, childEvents?: Array<{ type: string; [key: string]: unknown }>, options: { resultsDir?: string; sessionId?: string } = {}) {
-	const { pi, tools, commands } = mockPi();
+	const { pi, tools, commands, busEvents } = mockPi();
 	const children: FakeStepChild[] = [];
 	substepsExtension(pi, {
 		createChild: async () => {
@@ -64,5 +64,5 @@ export function makeExtension(childPid?: number, childEvents?: Array<{ type: str
 		...(options.resultsDir != null ? { resultsDir: options.resultsDir } : {}),
 		...(options.sessionId != null ? { sessionId: options.sessionId } : {}),
 	});
-	return { pi, tools, commands, children };
+	return { pi, tools, commands, children, busEvents };
 }

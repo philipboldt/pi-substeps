@@ -4,6 +4,7 @@
  */
 
 import type { ChildEvent, ChildFactory } from "../child/types.ts";
+import type { SubstepsRunBus } from "../events.ts";
 import type { HandoffMode } from "../prompt.ts";
 import type { UsageTotals } from "../usage.ts";
 import type { PlanStore, StepThinkingLevel } from "../plan.ts";
@@ -217,4 +218,9 @@ export interface StepEngineDeps {
 	maxTurns?: number;
 	/** Default idle watchdog window (ms); default config idleTimeoutMs() (10 min). */
 	idleTimeoutMs?: number;
+	/**
+	 * Run event bus (PLAN.md 3.6): receives substeps:run_started/updated/settled
+	 * when the extension wires it to pi.events. Optional; absent = no bus.
+	 */
+	events?: SubstepsRunBus;
 }

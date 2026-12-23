@@ -25,6 +25,7 @@ import { writeResultArtifact } from "./results.ts";
 import { describeChildEvent } from "./format.ts";
 import { kindDefaultTools, MAX_STEP_ATTEMPTS, PlanStore, type PlanStep, type StepStatus, type StepThinkingLevel } from "./plan.ts";
 import { contractViolationFeedback, resolveOutputContract, validateOutput } from "./output.ts";
+import { runEventPayload } from "./events.ts";
 import { addUsage, buildUsageReport, emptyUsage, extractUsage, type UsageReport, type UsageTotals } from "./usage.ts";
 import { addActivity, recordChildEvent } from "./engine/activities.ts";
 import { RunWatchdog } from "./engine/watchdog.ts";
@@ -57,6 +58,9 @@ export type {
 
 import type { StepEngineDeps } from "./engine/types.ts";
 
+/** Which bus phase an engine emit publishes (undefined = derive from status). */
+type BusPhase = "started" | "updated" | "settled";
+
 export class StepEngine {
 	#deps: StepEngineDeps;
 	#createChild: ChildFactory;
@@ -69,6 +73,8 @@ export class StepEngine {
 	#stepUsage = new Map<string, UsageTotals>();
 	#listeners = new Set<(handle: RunHandle) => void>();
 	#eventListeners = new Set<(handle: RunHandle, event: ChildEvent) => void>();
+	/** Run handles already published as settled (one settle per run; PLAN 3.6). */
+	#settledRuns = new WeakSet<RunHandle>();
 
 	constructor(deps: StepEngineDeps) {
 		this.#deps = deps;
@@ -109,11 +115,38 @@ export class StepEngine {
 		return buildUsageReport(this.#stepUsage);
 	}
 
-	#emit(): void {
+	#emit(phase?: BusPhase): void {
 		const handle = this.#active ?? this.#last;
 		if (!handle) return;
 		handle.revision += 1;
 		for (const listener of this.#listeners) listener(handle);
+		this.#busPublish(handle, phase ?? (handle.status === "running" ? "updated" : "settled"));
+	}
+
+	/**
+	 * Publish one bus event (PLAN.md 3.6). `started` is published explicitly at
+	 * the run's first emit; `updated` rides every engine emit while the run is
+	 * live; `settled` fires exactly once per run handle, deferred until the
+	 * handle carries its final endedAt (so durationMs is complete).
+	 */
+	#busPublish(handle: RunHandle, phase: BusPhase): void {
+		const bus = this.#deps.events;
+		if (!bus) return;
+		if (phase === "settled") {
+			// A settle before endedAt is final (e.g. the "Finished" note emitted
+			// before #finish runs) would carry no duration — wait for #finish.
+			if (handle.endedAt == null) return;
+			if (this.#settledRuns.has(handle)) return;
+			this.#settledRuns.add(handle);
+		}
+		const event = runEventPayload(handle);
+		try {
+			if (phase === "started") bus.runStarted(event);
+			else if (phase === "updated") bus.runUpdated(event);
+			else bus.runSettled(event);
+		} catch {
+			/* a broken bus must never break the run */
+		}
 	}
 
 	async runStep(ref: string | number, options: RunStepOptions = {}): Promise<StepResult> {
@@ -194,7 +227,7 @@ export class StepEngine {
 			plan.markRunning(step.id);
 			handle.attempt = step.attempts;
 			this.#deps.onPlanChanged?.(plan);
-			this.#emit();
+			this.#emit("started");
 
 			let child: ChildHandle | undefined;
 			// Debug mirror of child events (PI_SUBSTEPS_DEBUG=1 → stderr, or explicit sink).
@@ -371,7 +404,7 @@ export class StepEngine {
 				publish: (handle) => {
 					this.#active = handle;
 					this.#last = handle;
-					this.#emit();
+					this.#emit("started");
 				},
 				clearActive: () => {
 					this.#active = undefined;

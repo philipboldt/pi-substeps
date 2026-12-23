@@ -20,6 +20,7 @@ import { sdkChildFactory } from "./child/sdk.ts";
 import type { ChildFactory } from "./child/types.ts";
 import { childBackend, type ChildBackend, resultsDir, runsDir } from "./config.ts";
 import { StepEngine } from "./engine.ts";
+import { createSubstepsEventBus } from "./events.ts";
 import { PlanStore, type Plan } from "./plan.ts";
 import type { HandoffMode } from "./prompt.ts";
 import { pruneResults } from "./results.ts";
@@ -92,6 +93,9 @@ export default function substepsExtension(pi: ExtensionAPI, options: SubstepsExt
 		...(options.timeoutSec != null ? { timeoutSec: options.timeoutSec } : {}),
 		...(options.maxTurns != null ? { maxTurns: options.maxTurns } : {}),
 		...(options.idleTimeoutMs != null ? { idleTimeoutMs: options.idleTimeoutMs } : {}),
+		// Run event bus (PLAN.md 3.6): substeps:run_started|updated|settled on
+		// pi.events for other extensions; undefined when the host has no bus.
+		events: createSubstepsEventBus(pi.events),
 		onPlanChanged: (store) => {
 			try {
 				pi.appendEntry(PLAN_ENTRY_TYPE, store.toJSON());

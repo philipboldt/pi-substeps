@@ -168,6 +168,34 @@ so `node test/plan-driver.mjs …` prints them live as `[progress]` lines (plus
 call), and `tail -f` IS the live view. The step tool result remains the source
 of truth; the channel is pure observability.
 
+## Event bus
+
+On top of the same engine events, the extension publishes run lifecycle events
+on pi's shared extension bus (`pi.events`, PLAN 3.6), so **other extensions**
+can subscribe instead of scraping stderr or notify lines:
+
+| Channel | Fires when | Payload |
+|---|---|---|
+| `substeps:run_started` | a step run (worker or reviewer gate) is published | `SubstepsRunEvent` |
+| `substeps:run_updated` | every engine emit while the run is live (child progress, activity notes) | `SubstepsRunEvent` |
+| `substeps:run_settled` | the run finished (done/error/aborted) — exactly once, duration final | `SubstepsRunEvent` |
+
+```typescript
+// in another pi extension:
+pi.events.on("substeps:run_settled", (event) => {
+  const { stepId, stepTitle, status, durationMs, usage } = event as SubstepsRunEvent;
+  // e.g. notify, log, feed a wt watcher …
+});
+```
+
+Every payload is a snapshot of the run handle (`src/events.ts`): `stepId`,
+`stepTitle`, `status`, `revision` (cheap change detection), `startedAt`/
+`endedAt`/`durationMs`, `attempt`, `stopReason`, `error`, accumulated `usage`
+(PLAN 3.5), `activityCount`, `lastActivity`, and the child's `childPid`. The
+bus is additive — the engine's internal `onUpdate`/`onEvent` subscribers
+(overlay, progress channel, live wiring) keep working untouched, and
+`PI_SUBSTEPS_DEBUG` stays the stderr debug path.
+
 ## Watch modes
 
 The `watch` param of `substeps_step` / `substeps_run` controls in-TUI visibility:
@@ -269,6 +297,7 @@ src/
 ├── config.ts         # typed PI_SUBSTEPS_* env parsing (single doc point)
 ├── cli-path.ts       # pi CLI resolution (src + tests share it)
 ├── progress.ts       # live progress emitter (throttle/batch/cap)
+├── events.ts         # run event bus: substeps:run_started|updated|settled on pi.events
 ├── format.ts         # tool-call summaries, truncation, durations, event descriptions
 ├── viewer.ts         # SubstepViewer TUI component
 ├── child/
