@@ -119,6 +119,8 @@ describe("coerceWatchValue", () => {
 	it("keeps literals, booleans, and unknowns as-is", () => {
 		expect(coerceWatchValue("auto")).toBe("auto");
 		expect(coerceWatchValue("overlay")).toBe("overlay");
+		// Legacy 'window' is kept verbatim (no breaking change); the mode switch
+		// in step.ts/run.ts treats it exactly like 'auto' (inline in TUI, none in RPC).
 		expect(coerceWatchValue("window")).toBe("window");
 		expect(coerceWatchValue(false)).toBe(false);
 		expect(coerceWatchValue(true)).toBe(true);

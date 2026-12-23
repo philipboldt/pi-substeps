@@ -136,6 +136,12 @@ export function stepMaxTurns(env: Record<string, string | undefined> = process.e
  * Normalise the `watch` tool param before the mode switch. The parent model
  * sometimes serialises booleans as strings ("False"/"True" seen in driver
  * sessions): coerce those, keep anything else as-is.
+ *
+ * "window" is a legacy value from when it opened an external terminal watch
+ * window. The window watcher is gone, so the mode switch in step.ts/run.ts
+ * treats "window" exactly like "auto" (live trace inline in the TUI chat
+ * window, 'none' in RPC/print); it is still accepted and returned verbatim
+ * so no caller breaks.
  */
 export function coerceWatchValue(value: unknown): "auto" | "overlay" | "window" | boolean {
 	if (typeof value === "string") {

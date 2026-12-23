@@ -147,6 +147,19 @@ describe("substeps_run tool", () => {
 		expect(children).toHaveLength(2);
 	});
 
+	it("defaults to watch:'overlay' — no watch param opens the live overlay in TUI mode", async () => {
+		const { tool } = makeRunTool();
+		const { ctx, customOpens, notifications } = fakeTuiCtx();
+
+		const result = await tool.execute("tc1", { review: "none" }, undefined, undefined, ctx);
+
+		// openViewer() goes through ctx.ui.custom(..., { overlay: true }) — the
+		// default watch:'overlay' must open it exactly once without a param.
+		expect(customOpens()).toBe(1);
+		expect(notifications).toEqual([]);
+		expect(result.details.doneCount).toBe(3);
+	});
+
 	it("TUI mode streams live progress inline (no chat notify spam)", async () => {
 		const { tool } = makeRunTool();
 		const { ctx, notifications } = fakeTuiCtx();

@@ -10,7 +10,7 @@ import type { ChildEvent, ChildHandle } from "../../src/child/types.ts";
 import { StepEngine } from "../../src/engine.ts";
 import { PlanStore } from "../../src/plan.ts";
 import { createSubstepsStepTool } from "../../src/tools/step.ts";
-import { fakeCtx, mockPi } from "../helpers/mock-pi.ts";
+import { fakeCtx, fakeTuiCtx, mockPi } from "../helpers/mock-pi.ts";
 
 /** Fake child that emits events synchronously inside prompt() before settling. */
 function makeSyncChild(events: ChildEvent[], pid = 4321): ChildHandle {
@@ -93,6 +93,21 @@ describe("substeps_step TUI vs non-TUI progress", () => {
 		expect(result.details.pid).toBe(25748);
 		expect(result.details.activityCount).toBeGreaterThan(0);
 		expect(Array.isArray(result.details.activities)).toBe(true);
+	});
+
+	it("defaults to watch:'overlay' — no watch param opens the live overlay in TUI mode", async () => {
+		const { tool } = makeStepTool(sampleEvents, 25748);
+		const { ctx, customOpens, notifications } = fakeTuiCtx();
+
+		const result = await tool.execute("tc1", { step: 1 }, undefined, undefined, ctx);
+
+		// openViewer() goes through ctx.ui.custom(..., { overlay: true }) — the
+		// default watch:'overlay' must open it exactly once without a param.
+		expect(customOpens()).toBe(1);
+		// Overlay mode: no inline streaming, no chat notify spam.
+		expect(notifications).toEqual([]);
+		expect(result.details.status).toBe("done");
+		expect(result.details.stepId).toBe("s1");
 	});
 
 	it("in non-TUI (RPC/print) mode, still emits live progress notify lines", async () => {

@@ -64,6 +64,10 @@ export function createSubstepsRunTool(deps: SubstepsToolContext) {
 			}
 
 			const w = coerceWatchValue(params.watch ?? "overlay");
+			// 'overlay' is the default (full-screen overlay in the TUI); false
+			// keeps a compact status line only. Legacy 'window' (once an external
+			// watch window) is treated exactly like 'auto': inline in the TUI,
+			// none in RPC/print.
 			const mode =
 				w === false ? "none" :
 				w === "overlay" && ctx.mode === "tui" ? "overlay" :

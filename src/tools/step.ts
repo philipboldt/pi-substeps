@@ -75,8 +75,10 @@ export function createSubstepsStepTool(deps: SubstepsToolContext) {
 			const w = coerceWatchValue(params.watch ?? "overlay");
 			// Render live progress directly inside the chat window's tool block
 			// (nothing below the input line, and never open a second terminal
-			// window). 'overlay' opens the full-screen scrollable overlay;
-			// false keeps the running tool block to a single summary line.
+			// window). 'overlay' opens the full-screen scrollable overlay (the
+			// default); false keeps the running tool block to a single summary
+			// line. Legacy 'window' (once an external watch window) is treated
+			// exactly like 'auto': inline in the TUI, none in RPC.
 			const mode =
 				w === false ? "none" :
 				w === "overlay" && ctx.mode === "tui" ? "overlay" :
