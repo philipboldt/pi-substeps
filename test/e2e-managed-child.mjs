@@ -16,7 +16,7 @@
 // Usage: node test/e2e-managed-child.mjs   (exit 0 = PASS, 1 = FAIL)
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveCliPath } from "../src/cli-path.ts"; // node type-stripping; honors PI_SUBSTEPS_CLI
@@ -69,6 +69,19 @@ function pidRecordPath(pid) {
 
 function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// --- provider preflight --------------------------------------------------------
+// The smoke prompts a real model through the managed child; a machine without
+// a logged-in pi provider (e.g. CI runners, which only get node_modules) can
+// never settle and would burn the full timeout. Skip cleanly unless forced —
+// e.g. a self-hosted runner with credentials provisioned.
+function agentDir() {
+	return process.env.PI_CODING_AGENT_DIR ?? process.env.TAU_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+}
+if (!existsSync(join(agentDir(), "auth.json")) && process.env.PI_E2E_REQUIRE_PROVIDER !== "1") {
+	console.log(`[e2e] SKIP: no provider auth.json in ${agentDir()} — the child could never settle. Set PI_E2E_REQUIRE_PROVIDER=1 to force.`);
+	process.exit(0);
 }
 
 // --- spawn the parent pi session (RPC + extension) ---------------------------

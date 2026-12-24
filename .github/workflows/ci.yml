@@ -28,6 +28,8 @@ jobs:
       # orphan cleanup). Needs the pi CLI; npm installs peerDependencies by
       # default, so @earendil-works/pi-coding-agent is resolvable. Windows
       # only: tasklist-based process polling is the least-portable path.
+      # GitHub-hosted runners have no logged-in pi provider, so the script
+      # skips cleanly (exit 0) unless PI_E2E_REQUIRE_PROVIDER=1.
       - name: e2e managed-child smoke
         if: matrix.os == 'windows-latest'
         run: node test/e2e-managed-child.mjs
